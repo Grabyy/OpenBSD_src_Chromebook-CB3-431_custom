@@ -44,6 +44,7 @@ struct dwiic_crs {
 
 int		dwiic_acpi_match(struct device *, void *, void *);
 void		dwiic_acpi_attach(struct device *, struct device *, void *);
+void		dwiic_acpi_rescan(struct device *);
 
 int		dwiic_acpi_parse_crs(int, union acpi_resource *, void *);
 int		dwiic_acpi_found_ihidev(struct dwiic_softc *,
@@ -272,6 +273,14 @@ dwiic_acpi_attach(struct device *parent, struct device *self, void *aux)
 #endif
 }
 
+void
+dwiic_acpi_rescan(struct device *self)
+{
+	struct dwiic_softc *sc = (struct dwiic_softc *)self;
+
+	aml_find_node(sc->sc_devnode, "_HID", dwiic_acpi_found_hid, sc);
+}
+
 int
 dwiic_acpi_parse_crs(int crsidx, union acpi_resource *crs, void *arg)
 {
@@ -476,8 +485,14 @@ dwiic_acpi_found_hid(struct aml_node *node, void *arg)
 		return dwiic_acpi_found_ihidev(sc, node, dev, crs);
 	else if (dwiic_matchhids(dev, iatp_hids))
 		return dwiic_acpi_found_iatp(sc, node, dev, crs);
-	else if (dwiic_matchhids(dev, ietp_hids) || dwiic_matchhids(cdev, ietp_hids))
+	else if (dwiic_matchhids(dev, ietp_hids) || dwiic_matchhids(cdev, ietp_hids)) {
+		if (crs.gpio_int_node != NULL && crs.gpio_int_node->gpio == NULL) {
+       printf("dwiic: deferring IETP\n");
+       config_defer(&sc->sc_dev, dwiic_acpi_rescan);
+       return 0;
+		}
 		return dwiic_acpi_found_ietp(sc, node, dev, crs);
+	}
 
 	memset(&ia, 0, sizeof(ia));
 	ia.ia_tag = sc->sc_iba.iba_tag;
