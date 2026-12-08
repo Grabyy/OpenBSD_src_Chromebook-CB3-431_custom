@@ -1,4 +1,4 @@
-/*	$OpenBSD: output-json.c,v 1.61 2026/07/07 13:38:54 claudio Exp $ */
+/*	$OpenBSD: output-json.c,v 1.69 2026/12/06 19:22:36 job Exp $ */
 /*
  * Copyright (c) 2019 Claudio Jeker <claudio@openbsd.org>
  *
@@ -52,11 +52,6 @@ outputheader_json(struct validation_data *vd, struct stats *st)
 	json_do_int("roas", st->repo_tal_stats.roas);
 	json_do_int("failedroas", st->repo_tal_stats.roas_fail);
 	json_do_int("invalidroas", st->repo_tal_stats.roas_invalid);
-	if (experimental) {
-		json_do_int("spls", st->repo_tal_stats.spls);
-		json_do_int("failedspls", st->repo_tal_stats.spls_fail);
-		json_do_int("invalidspls", st->repo_tal_stats.spls_invalid);
-	}
 	json_do_int("aspas", st->repo_tal_stats.aspas);
 	json_do_int("failedaspas", st->repo_tal_stats.aspas_fail);
 	json_do_int("invalidaspas", st->repo_tal_stats.aspas_invalid);
@@ -65,7 +60,8 @@ outputheader_json(struct validation_data *vd, struct stats *st)
 	json_do_int("invalidcertificates", st->repo_tal_stats.certs_fail);
 	json_do_int("nonfunctionalcas", st->repo_tal_stats.certs_nonfunc);
 	json_do_int("deferredcas", st->repo_tal_stats.certs_nonfunc_deferred);
-	json_do_int("taks", st->repo_tal_stats.taks);
+	json_do_int("unconfirmedcas", st->repo_tal_stats.certs_unconfirmed);
+	json_do_int("badcas", st->repo_tal_stats.certs_bad);
 	json_do_int("tals", st->tals);
 	json_do_int("invalidtals", talsz - st->tals);
 
@@ -80,8 +76,6 @@ outputheader_json(struct validation_data *vd, struct stats *st)
 	json_do_int("repositories", st->repos);
 	json_do_int("vrps", st->repo_tal_stats.vrps);
 	json_do_int("uniquevrps", st->repo_tal_stats.vrps_uniqs);
-	json_do_int("vsps", st->repo_tal_stats.vsps);
-	json_do_int("uniquevsps", st->repo_tal_stats.vsps_uniqs);
 	json_do_int("vaps", st->repo_tal_stats.vaps);
 	json_do_int("uniquevaps", st->repo_tal_stats.vaps_uniqs);
 	json_do_int("cachedir_new_files", st->repo_stats.new_files);
@@ -105,6 +99,7 @@ print_vap(struct vap *v)
 	json_do_object("aspa", 1);
 	json_do_uint("customer_asid", v->custasid);
 	json_do_int("expires", v->expires);
+	json_do_string("ta", taldescs[v->talid]);
 
 	json_do_array("providers");
 	for (i = 0; i < v->num_providers; i++)
@@ -124,38 +119,13 @@ output_aspa(struct vap_tree *vaps)
 	json_do_end();
 }
 
-static void
-output_spl(struct vsp_tree *vsps)
-{
-	struct vsp	*vsp;
-	char		 buf[64];
-	size_t		 i;
-
-	json_do_array("signedprefixlists");
-	RB_FOREACH(vsp, vsp_tree, vsps) {
-		json_do_object("vsp", 1);
-		json_do_uint("origin_as", vsp->asid);
-		json_do_array("prefixes");
-		for (i = 0; i < vsp->num_prefixes; i++) {
-			ip_addr_print(&vsp->prefixes[i].prefix,
-			    vsp->prefixes[i].afi, buf, sizeof(buf));
-			json_do_string("prefix", buf);
-		}
-		json_do_end();
-		json_do_int("expires", vsp->expires);
-		json_do_string("ta", taldescs[vsp->talid]);
-		json_do_end();
-	}
-	json_do_end();
-}
-
 int
 output_json(FILE *out, struct validation_data *vd, struct stats *st)
 {
 	char			 buf[64];
 	struct vrp		*v;
 	struct brk		*b;
-	struct nonfunc_ca	*nca;
+	struct ca		*ca;
 
 	json_do_start(out);
 	outputheader_json(vd, st);
@@ -187,28 +157,29 @@ output_json(FILE *out, struct validation_data *vd, struct stats *st)
 	json_do_end();
 
 	json_do_array("nonfunc_cas");
-	RB_FOREACH(nca, nca_tree, &vd->ncas) {
+	RB_FOREACH(ca, ca_tree, &vd->cas) {
+		if (!ca->nonfunc || ca->purpose != CERT_PURPOSE_CA)
+			continue;
+
 		json_do_object("nca", 1);
-		json_do_string("location", nca->location);
-		json_do_string("ta", taldescs[nca->talid]);
-		json_do_string("caRepository", nca->carepo);
-		json_do_string("rpkiManifest", nca->mfturi);
-		if (nca->notify != NULL)
-			json_do_string("rpkiNotify", nca->notify);
-		json_do_string("aki", nca->aki);
-		json_do_string("ski", nca->ski);
-		json_do_int("since", (long long)nca->since);
-		json_do_int("last_attempt", (long long)nca->last_attempt);
-		json_do_int("total_attempts", nca->attempts);
+		json_do_string("location", ca->location);
+		json_do_string("ta", taldescs[ca->talid]);
+		json_do_string("caRepository", ca->carepo);
+		json_do_string("rpkiManifest", ca->mfturi);
+		if (ca->notify != NULL)
+			json_do_string("rpkiNotify", ca->notify);
+		if (ca->aki != NULL)
+			json_do_string("aki", ca->aki);
+		json_do_string("ski", ca->ski);
+		json_do_int("since", (long long)ca->since);
+		json_do_int("last_attempt", (long long)ca->last_attempt);
+		json_do_int("total_attempts", ca->attempts);
 		json_do_end();
 	}
 	json_do_end();
 
 	if (!excludeaspa)
 		output_aspa(&vd->vaps);
-
-	if (experimental)
-		output_spl(&vd->vsps);
 
 	return json_do_finish();
 }

@@ -1,4 +1,4 @@
-/*	$OpenBSD: repo.c,v 1.91 2026/07/28 18:58:22 claudio Exp $ */
+/*	$OpenBSD: repo.c,v 1.106 2026/12/07 10:31:44 job Exp $ */
 /*
  * Copyright (c) 2021 Claudio Jeker <claudio@openbsd.org>
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
@@ -41,7 +41,7 @@ extern struct stats	stats;
 extern int		rrdpon;
 extern int		repo_timeout;
 extern time_t		deadline;
-int			nofetch;
+static int		nofetch[TALSZ_MAX];
 
 enum repo_state {
 	REPO_LOADING = 0,
@@ -65,6 +65,7 @@ struct rrdprepo {
 	int			 file_failed;
 	time_t			 last_reset;
 	time_t			 mtime;
+	int			 talid;
 };
 static SLIST_HEAD(, rrdprepo)	rrdprepos = SLIST_HEAD_INITIALIZER(rrdprepos);
 
@@ -333,7 +334,7 @@ repo_done(const void *vp, int ok)
 			continue;
 
 		/* for rrdp try to fall back to rsync */
-		if (vp == rp->rrdp && !ok && !nofetch) {
+		if (vp == rp->rrdp && !ok && !nofetch[rp->talid]) {
 			rp->rrdp = NULL;
 			rp->rsync = rsync_get(rp->repouri, rp->basedir);
 			/* need to check if it was already loaded */
@@ -350,7 +351,6 @@ repo_done(const void *vp, int ok)
 
 /*
  * Build TA file name based on the repo info.
- * If temp is set add Xs for mkostemp.
  */
 static char *
 ta_filename(const struct tarepo *tr)
@@ -483,7 +483,7 @@ rsync_get(const char *uri, const char *validdir)
 	struct rsyncrepo *rr;
 	char *repo = NULL;
 
-	if (!rsync_base_uri(uri, &repo))
+	if (!rsync_base_uri(uri, strlen(uri), &repo))
 		errx(1, "bad caRepository URI: %s", uri);
 
 	SLIST_FOREACH(rr, &rsyncrepos, entry)
@@ -898,7 +898,7 @@ rrdp_session_read(struct ibuf *b)
 }
 
 static struct rrdprepo *
-rrdp_get(const char *uri)
+rrdp_get(int talid, const char *uri)
 {
 	struct rrdp_session *state;
 	struct rrdprepo *rr;
@@ -914,6 +914,7 @@ rrdp_get(const char *uri)
 		err(1, NULL);
 
 	rr->id = ++repoid;
+	rr->talid = talid;
 	SLIST_INSERT_HEAD(&rrdprepos, rr, entry);
 
 	if ((rr->notifyuri = strdup(uri)) == NULL)
@@ -1005,6 +1006,12 @@ rrdp_handle_file(unsigned int id, enum publish_type pt, char *uri,
 	if (pt == PUB_DEL) {
 		filepath_add(&rr->deleted, uri, 0, 0, 1);
 	} else {
+		if (dlen < MIN_FILE_SIZE) {
+			warnx("%s: too small publish element: %s",
+			    rr->notifyuri, uri);
+			return 0;
+		}
+
 		fp = filepath_find(&rr->deleted, uri);
 		if (fp != NULL) {
 			filepath_put(&rr->deleted, fp);
@@ -1122,14 +1129,14 @@ rrdp_finish(unsigned int id, int ok)
 	if (ok && !rr->file_failed) {
 		logx("%s: loaded from network", rr->notifyuri);
 		if (time(NULL) - rr->mtime > 24 * 60 * 60) {
-			warnx("%s: notification file not modified since %s",
+			logx("%s: notification file not modified since %s",
 			    rr->notifyuri, time2str(rr->mtime));
 		}
 		stats.rrdp_repos++;
 		rr->state = REPO_DONE;
 	} else {
 		warnx("%s: load from network failed, fallback to %s",
-		    rr->notifyuri, nofetch ? "cache" : "rsync");
+		    rr->notifyuri, nofetch[rr->talid] ? "cache" : "rsync");
 		stats.rrdp_fails++;
 		rr->state = REPO_FAILED;
 		/* clear the RRDP repo since it failed */
@@ -1228,7 +1235,7 @@ repo_lookup(int talid, const char *uri, const char *notify)
 	struct repo	*rp;
 	char		*repouri = NULL;
 
-	if (!rsync_base_uri(uri, &repouri))
+	if (!rsync_base_uri(uri, strlen(uri), &repouri))
 		errx(1, "bad caRepository URI: %s", uri);
 
 	/* Look up in repository table. */
@@ -1257,11 +1264,11 @@ repo_lookup(int talid, const char *uri, const char *notify)
 	if (++talrepocnt[talid] >= MAX_REPO_PER_TAL) {
 		if (talrepocnt[talid] == MAX_REPO_PER_TAL)
 			warnx("too many repositories under %s", tals[talid]);
-		nofetch = 1;
+		nofetch[talid] = 1;
 	}
 
 	/* check if sync disabled ... */
-	if (noop || nofetch) {
+	if (noop || nofetch[talid]) {
 		logx("%s: using cache", rp->basedir);
 		entityq_flush(&rp->queue, rp);
 		return rp;
@@ -1273,7 +1280,7 @@ repo_lookup(int talid, const char *uri, const char *notify)
 
 	/* ... else try RRDP first if available then rsync */
 	if (notify != NULL)
-		rp->rrdp = rrdp_get(notify);
+		rp->rrdp = rrdp_get(talid, notify);
 	if (rp->rrdp == NULL)
 		rp->rsync = rsync_get(uri, rp->basedir);
 
@@ -1363,6 +1370,8 @@ repo_basedir(const struct repo *rp, int wantvalid)
 unsigned int
 repo_id(const struct repo *rp)
 {
+	if (rp == NULL)
+		return 0;
 	return rp->id;
 }
 
@@ -1430,21 +1439,22 @@ repo_talid(const struct repo *rp)
 }
 
 int
-repo_queued(struct repo *rp, struct entity *p)
+repo_queued(struct repo *rp, struct entity *ent)
 {
 	if (repo_state(rp) == REPO_LOADING) {
-		TAILQ_INSERT_TAIL(&rp->queue, p, entries);
+		TAILQ_INSERT_TAIL(&rp->queue, ent, entries);
 		return 1;
 	}
 	return 0;
 }
 
 void
-repo_printinfo(size_t qlen)
+repo_printinfo(size_t qlen, size_t lpqlen)
 {
 	struct repo	*rp;
 
-	warnx("%zu outstanding entities", qlen);
+	warnx("Outstanding entities: %zu regular, %zu lower priority", qlen,
+	    lpqlen);
 
 	SLIST_FOREACH(rp, &repos, entry) {
 		if (TAILQ_EMPTY(&rp->queue))
@@ -1493,6 +1503,7 @@ repo_check_timeout(int timeout)
 	struct repo	*rp;
 	time_t		 now;
 	int		 diff;
+	unsigned int	 i;
 
 	now = getmonotime();
 
@@ -1500,7 +1511,8 @@ repo_check_timeout(int timeout)
 	if (deadline != 0) {
 		if (deadline <= now) {
 			warnx("deadline reached, giving up on repository sync");
-			nofetch = 1;
+			for (i = 0; i < sizeof(nofetch) / sizeof(*nofetch); i++)
+				nofetch[i] = 1;
 			/* clear deadline since nofetch is set */
 			deadline = 0;
 			/* increase now enough so that all pending repos fail */
@@ -1543,16 +1555,26 @@ repostats_new_files_inc(struct repo *rp, const char *file)
 }
 
 void
-repo_stat_add_nca(struct nonfunc_ca *nca)
+repo_stat_count_ca(struct ca *ca)
 {
 	struct repo *rp;
 
-	SLIST_FOREACH(rp, &repos, entry) {
-		if (rp->id == nca->repoid) {
-			rp->stats[nca->talid].certs_nonfunc++;
+	if (!ca->nonfunc && ca->confirmed)
+		return;
 
-			if (nca->defer)
-				rp->stats[nca->talid].certs_nonfunc_deferred++;
+	SLIST_FOREACH(rp, &repos, entry) {
+		if (rp->id == ca->repoid) {
+			if (ca->nonfunc)
+				rp->stats[ca->talid].certs_nonfunc++;
+
+			if (ca->nonfunc && ca->defer)
+				rp->stats[ca->talid].certs_nonfunc_deferred++;
+
+			if (!ca->confirmed)
+				rp->stats[ca->talid].certs_unconfirmed++;
+
+			if (ca->bad)
+				rp->stats[ca->talid].certs_bad++;
 
 			break;
 		}
@@ -1634,6 +1656,9 @@ repo_stat_inc(struct repo *rp, int talid, enum rtype type, enum stype subtype)
 		case STYPE_PROVIDERS:
 			rp->stats[talid].vaps_pas++;
 			break;
+		case STYPE_DEC_PROVIDERS:
+			rp->stats[talid].vaps_pas--;
+			break;
 		case STYPE_OVERFLOW:
 			rp->stats[talid].vaps_overflowed++;
 			break;
@@ -1641,35 +1666,8 @@ repo_stat_inc(struct repo *rp, int talid, enum rtype type, enum stype subtype)
 			break;
 		}
 		break;
-	case RTYPE_SPL:
-		switch (subtype) {
-		case STYPE_OK:
-			rp->stats[talid].spls++;
-			break;
-		case STYPE_FAIL:
-			rp->stats[talid].spls_fail++;
-			break;
-		case STYPE_INVALID:
-			rp->stats[talid].spls_invalid++;
-			break;
-		case STYPE_TOTAL:
-			rp->stats[talid].vsps++;
-			break;
-		case STYPE_UNIQUE:
-			rp->stats[talid].vsps_uniqs++;
-			break;
-		case STYPE_DEC_UNIQUE:
-			rp->stats[talid].vsps_uniqs--;
-			break;
-		default:
-			break;
-		}
-		break;
 	case RTYPE_CRL:
 		rp->stats[talid].crls++;
-		break;
-	case RTYPE_TAK:
-		rp->stats[talid].taks++;
 		break;
 	default:
 		break;
@@ -1876,9 +1874,12 @@ repo_cleanup_entry(FTSENT *e, struct filepath_tree *tree, int cachefd)
 	path = skip_dotslash(e->fts_path);
 	switch (e->fts_info) {
 	case FTS_NSOK:
-		if (e->fts_level == 1 && fts_state.type == BASE_DIR &&
-		    strcmp(e->fts_name, NCA_HISTORY) == 0)
-			break;
+		if (e->fts_level == 1 && fts_state.type == BASE_DIR) {
+			if (strcmp(e->fts_name, CA_STATE) == 0)
+				break;
+			if (strcmp(e->fts_name, NCA_HISTORY) == 0)
+				break;
+		}
 		if (filepath_exists(tree, path)) {
 			e->fts_parent->fts_number++;
 			break;

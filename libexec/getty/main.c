@@ -1,4 +1,4 @@
-/*	$OpenBSD: main.c,v 1.57 2026/07/23 11:13:36 daniel Exp $	*/
+/*	$OpenBSD: main.c,v 1.59 2026/11/24 05:48:13 robert Exp $	*/
 
 /*-
  * Copyright (c) 1980, 1993

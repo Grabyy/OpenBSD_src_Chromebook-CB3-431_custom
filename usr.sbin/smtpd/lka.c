@@ -1,4 +1,4 @@
-/*	$OpenBSD: lka.c,v 1.252 2026/05/26 22:49:18 gilles Exp $	*/
+/*	$OpenBSD: lka.c,v 1.255 2026/12/06 13:56:13 op Exp $	*/
 
 /*
  * Copyright (c) 2008 Pierre-Yves Ritschard <pyr@openbsd.org>
@@ -36,7 +36,7 @@ static void lka_sig_handler(int, short, void *);
 static int lka_authenticate(const char *, const char *, const char *);
 static int lka_credentials(const char *, const char *, char *, size_t);
 static int lka_userinfo(const char *, const char *, struct userinfo *);
-static int lka_addrname(const char *, const struct sockaddr *,
+static int lka_addrname(const char *, const struct sockaddr_storage *,
     struct addrname *);
 static int lka_mailaddrmap(const char *, const char *, const struct mailaddr *);
 
@@ -93,7 +93,6 @@ lka_imsg(struct mproc *p, struct imsg *imsg)
 
 	case IMSG_GETADDRINFO:
 	case IMSG_GETNAMEINFO:
-	case IMSG_RES_QUERY:
 		resolver_dispatch_request(p, imsg);
 		return;
 
@@ -131,11 +130,10 @@ lka_imsg(struct mproc *p, struct imsg *imsg)
 		m_msg(&m, imsg);
 		m_get_id(&m, &reqid);
 		m_get_string(&m, &tablename);
-		m_get_sockaddr(&m, (struct sockaddr *)&ss);
+		m_get_sockaddr(&m, &ss);
 		m_end(&m);
 
-		ret = lka_addrname(tablename, (struct sockaddr*)&ss,
-		    &addrname);
+		ret = lka_addrname(tablename, &ss, &addrname);
 
 		m_create(p, IMSG_SMTP_LOOKUP_HELO, 0, 0, -1);
 		m_add_id(p, reqid);
@@ -238,11 +236,10 @@ lka_imsg(struct mproc *p, struct imsg *imsg)
 		m_msg(&m, imsg);
 		m_get_id(&m, &reqid);
 		m_get_string(&m, &tablename);
-		m_get_sockaddr(&m, (struct sockaddr *)&ss);
+		m_get_sockaddr(&m, &ss);
 		m_end(&m);
 
-		ret = lka_addrname(tablename, (struct sockaddr*)&ss,
-		    &addrname);
+		ret = lka_addrname(tablename, &ss, &addrname);
 
 		m_create(p, IMSG_MTA_LOOKUP_HELO, 0, 0, -1);
 		m_add_id(p, reqid);
@@ -376,8 +373,8 @@ lka_imsg(struct mproc *p, struct imsg *imsg)
 		m_get_id(&m, &reqid);
 		m_get_string(&m, &rdns);
 		m_get_int(&m, &fcrdns);
-		m_get_sockaddr(&m, (struct sockaddr *)&ss_src);
-		m_get_sockaddr(&m, (struct sockaddr *)&ss_dest);
+		m_get_sockaddr(&m, &ss_src);
+		m_get_sockaddr(&m, &ss_dest);
 		m_end(&m);
 
 		lka_report_smtp_link_connect(direction, &tv, reqid, rdns, fcrdns, &ss_src, &ss_dest);
@@ -841,14 +838,14 @@ lka_userinfo(const char *tablename, const char *username, struct userinfo *res)
 }
 
 static int
-lka_addrname(const char *tablename, const struct sockaddr *sa,
+lka_addrname(const char *tablename, const struct sockaddr_storage *ss,
     struct addrname *res)
 {
 	struct table	*table;
 	union lookup	 lk;
 	const char	*source;
 
-	source = sa_to_text(sa);
+	source = ss_to_text(ss);
 
 	log_debug("debug: lka: helo %s:%s", tablename, source);
 	table = table_find(env, tablename);

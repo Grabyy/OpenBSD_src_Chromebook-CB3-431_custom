@@ -1,4 +1,4 @@
-/*	$OpenBSD: cpu.h,v 1.185 2026/03/31 16:46:22 deraadt Exp $	*/
+/*	$OpenBSD: cpu.h,v 1.187 2026/12/05 18:22:13 gnezdo Exp $	*/
 /*	$NetBSD: cpu.h,v 1.1 2003/04/26 18:39:39 fvdl Exp $	*/
 
 /*-
@@ -52,7 +52,6 @@
 #include <sys/rwlock.h>
 #include <sys/sched.h>
 #include <sys/sensors.h>
-#include <sys/srp.h>
 #include <sys/xcall.h>
 #include <uvm/uvm_percpu.h>
 
@@ -170,6 +169,7 @@ struct cpu_info {
 	u_int32_t	ci_feature_sefflags_ebx;/* [I] */
 	u_int32_t	ci_feature_sefflags_ecx;/* [I] */
 	u_int32_t	ci_feature_sefflags_edx;/* [I] */
+	u_int32_t	ci_feature_sefflags_2_edx;/* [I] */
 	u_int32_t	ci_feature_amdspec_ebx;	/* [I] */
 	u_int32_t	ci_feature_amdsev_eax;	/* [I] */
 	u_int32_t	ci_feature_amdsev_ebx;	/* [I] */
@@ -216,7 +216,6 @@ struct cpu_info {
 #define CI_DDB_INDDB		4
 
 #ifdef MULTIPROCESSOR
-	struct srp_hazard	ci_srp_hazards[SRP_HAZARD_NUM];
 	struct xcall_cpu	ci_xcall;
 #define __HAVE_UVM_PERCPU
 	struct uvm_pmr_cache	ci_uvm;		/* [o] page cache */

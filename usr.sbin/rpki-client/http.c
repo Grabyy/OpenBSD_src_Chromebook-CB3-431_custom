@@ -1,4 +1,4 @@
-/*	$OpenBSD: http.c,v 1.109 2026/08/05 19:15:22 claudio Exp $ */
+/*	$OpenBSD: http.c,v 1.114 2026/11/26 09:01:52 tb Exp $ */
 /*
  * Copyright (c) 2020 Nils Fisher <nils_fisher@hotmail.com>
  * Copyright (c) 2020 Claudio Jeker <claudio@openbsd.org>
@@ -330,7 +330,7 @@ url_encode(const char *path)
 			*(epathp++) = path[i];
 
 	*epathp = '\0';
-	return (epath);
+	return epath;
 }
 
 static char
@@ -397,10 +397,9 @@ recode_credentials(const char *userinfo)
 	ui = url_decode(userinfo);
 
 	ulen = strlen(ui);
-	if (base64_encode(ui, ulen, &creds) == -1)
-		errx(1, "error in base64 encoding");
+	base64_encode(ui, ulen, &creds);
 	free(ui);
-	return (creds);
+	return creds;
 }
 
 /*
@@ -912,10 +911,22 @@ http_free(struct http_connection *conn)
 static enum res
 http_done(struct http_connection *conn, enum http_result res)
 {
-	assert(conn->bufpos == 0);
-	assert(conn->iosz == 0);
-	assert(conn->chunked == 0);
-	assert(conn->redir_uri == NULL);
+	if (conn->bufpos != 0) {
+		warnx("%s: unexpected trailing data", conn_info(conn));
+		return http_failed(conn);
+	}
+	if (conn->iosz != 0) {
+		warnx("%s: missing data at end of transfer", conn_info(conn));
+		return http_failed(conn);
+	}
+	if (conn->chunked != 0) {
+		warnx("%s: unfinished chunked transfer", conn_info(conn));
+		return http_failed(conn);
+	}
+	if (conn->redir_uri != NULL) {
+		warnx("%s: unfinished redirect", conn_info(conn));
+		return http_failed(conn);
+	}
 
 	if (conn->gzipped) {
 		conn->gzipped = 0;
@@ -1476,6 +1487,7 @@ http_parse_header(struct http_connection *conn, char *buf)
 			free(redirurl);
 			return -1;
 		}
+		free(conn->redir_uri);
 		conn->redir_uri = redirurl;
 	} else if (strncasecmp(cp, TRANSFER_ENCODING,
 	    sizeof(TRANSFER_ENCODING) - 1) == 0) {
@@ -1711,7 +1723,10 @@ again:
 		conn->state = STATE_WRITE_DATA;
 		return WANT_POLLOUT;
 	case STATE_RESPONSE_CHUNKED_HEADER:
-		assert(conn->iosz == 0);
+		if (conn->iosz != 0) {
+			warnx("%s: bad chunk encoding", conn_info(conn));
+			return http_failed(conn);
+		}
 
 		buf = http_get_line(conn);
 		if (buf == NULL)
@@ -1873,7 +1888,10 @@ proxy_write(struct http_connection *conn)
 
 	assert(conn->state == STATE_PROXY_REQUEST);
 
-	assert(conn->bufpos < conn->bufsz);
+	if (conn->bufpos >= conn->bufsz) {
+		warnx("%s: proxy write underflow", conn_info(conn));
+		return http_failed(conn);
+	}
 	s = write(conn->fd, conn->buf + conn->bufpos,
 	    conn->bufsz - conn->bufpos);
 	if (s == -1) {
@@ -2006,7 +2024,8 @@ data_inflate_write(struct http_connection *conn)
 
 	conn->totalsz += s;
 	if (conn->totalsz > MAX_CONTENTLEN) {
-		warn("%s: too much decompressed data offered", conn_info(conn));
+		warnx("%s: too much decompressed data offered",
+		    conn_info(conn));
 		return http_failed(conn);
 	}
 

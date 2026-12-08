@@ -1,4 +1,4 @@
-/*	$OpenBSD: output-ometric.c,v 1.17 2026/06/24 09:06:20 job Exp $ */
+/*	$OpenBSD: output-ometric.c,v 1.21 2026/12/06 19:22:36 job Exp $ */
 /*
  * Copyright (c) 2022 Claudio Jeker <claudio@openbsd.org>
  *
@@ -46,6 +46,10 @@ set_common_stats(const struct repotalstats *in, struct ometric *metric,
 	    OKV("type", "state"), OKV("cert", "non-functional"), ol);
 	ometric_set_int_with_labels(metric, in->certs_nonfunc_deferred,
 	    OKV("type", "state"), OKV("cert", "sync-deferred"), ol);
+	ometric_set_int_with_labels(metric, in->certs_unconfirmed,
+	    OKV("type", "state"), OKV("cert", "unconfirmed"), ol);
+	ometric_set_int_with_labels(metric, in->certs_bad,
+	    OKV("type", "state"), OKV("cert", "bad"), ol);
 
 	ometric_set_int_with_labels(metric, in->mfts,
 	    OKV("type", "state"), OKV("manifest", "valid"), ol);
@@ -72,8 +76,6 @@ set_common_stats(const struct repotalstats *in, struct ometric *metric,
 	    OKV("type", "state"), OKV("router_key", "valid"), ol);
 	ometric_set_int_with_labels(metric, in->crls,
 	    OKV("type", "state"), OKV("crl", "valid"), ol);
-	ometric_set_int_with_labels(metric, in->taks,
-	    OKV("type", "state"), OKV("tak", "valid"), ol);
 
 	ometric_set_int_with_labels(metric, in->vrps,
 	    OKV("type", "state"), OKV("vrp", "total"), ol);
@@ -88,20 +90,6 @@ set_common_stats(const struct repotalstats *in, struct ometric *metric,
 	    OKV("type", "state"), OKV("vap providers", "total"), ol);
 	ometric_set_int_with_labels(metric, in->vaps_overflowed,
 	    OKV("type", "state"), OKV("vap overflowed"), ol);
-
-	if (experimental) {
-		ometric_set_int_with_labels(metric, in->spls,
-		    OKV("type", "state"), OKV("spl", "valid"), ol);
-		ometric_set_int_with_labels(metric, in->spls_fail,
-		    OKV("type", "state"), OKV("spl", "failed parse"), ol);
-		ometric_set_int_with_labels(metric, in->spls_invalid,
-		    OKV("type", "state"), OKV("spl", "invalid"), ol);
-	}
-
-	ometric_set_int_with_labels(metric, in->vsps,
-	    OKV("type", "state"), OKV("vsp", "total"), ol);
-	ometric_set_int_with_labels(metric, in->vsps_uniqs,
-	    OKV("type", "state"), OKV("vsp", "unique"), ol);
 }
 
 static void

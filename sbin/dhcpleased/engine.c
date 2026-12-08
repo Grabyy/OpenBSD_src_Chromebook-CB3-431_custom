@@ -1,4 +1,4 @@
-/*	$OpenBSD: engine.c,v 1.68 2026/08/14 15:57:30 florian Exp $	*/
+/*	$OpenBSD: engine.c,v 1.72 2026/11/19 08:45:21 florian Exp $	*/
 
 /*
  * Copyright (c) 2017, 2021 Florian Obser <florian@openbsd.org>
@@ -38,6 +38,7 @@
 #include <event.h>
 #include <imsg.h>
 #include <pwd.h>
+#include <resolv.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -1071,6 +1072,8 @@ parse_dhcp(struct dhcpleased_iface *iface, struct imsg_dhcp *dhcp)
 			strvisx(hostname, p, slen, VIS_SAFE | VIS_NL);
 			if (log_getverbose() > 1)
 				log_debug("DHO_HOST_NAME: %s", hostname);
+			if (!res_hnok(hostname))
+				*hostname = '\0';
 			p += dho_len;
 			rem -= dho_len;
 			break;
@@ -1090,6 +1093,8 @@ parse_dhcp(struct dhcpleased_iface *iface, struct imsg_dhcp *dhcp)
 			strvisx(domainname, p, slen, VIS_SAFE | VIS_NL);
 			if (log_getverbose() > 1)
 				log_debug("DHO_DOMAIN_NAME: %s", domainname);
+			if (!res_hnok(domainname))
+				*domainname = '\0';
 			p += dho_len;
 			rem -= dho_len;
 			break;
@@ -1259,10 +1264,9 @@ parse_dhcp(struct dhcpleased_iface *iface, struct imsg_dhcp *dhcp)
 			log_debug("ignoring unexpected DHCPOFFER");
 			return;
 		}
-		if (server_identifier.s_addr == INADDR_ANY &&
-		    dhcp_hdr->yiaddr.s_addr == INADDR_ANY) {
-			log_warnx("%s: did not receive server identifier or "
-			    "offered IP address", __func__);
+		if (server_identifier.s_addr == INADDR_ANY) {
+			log_warnx("%s: did not receive server identifier from "
+			    "%s", __func__, from);
 			return;
 		}
 #ifndef SMALL
@@ -1273,6 +1277,12 @@ parse_dhcp(struct dhcpleased_iface *iface, struct imsg_dhcp *dhcp)
 			break;
 		}
 #endif
+		if (dhcp_hdr->yiaddr.s_addr == INADDR_ANY) {
+			log_warnx("%s: did not receive offered IP address from "
+			    "%s", __func__, from);
+			return;
+		}
+
 		iface->server_identifier = server_identifier;
 		iface->dhcp_server = server_identifier;
 		iface->requested_ip = dhcp_hdr->yiaddr;
@@ -1289,10 +1299,14 @@ parse_dhcp(struct dhcpleased_iface *iface, struct imsg_dhcp *dhcp)
 			log_debug("ignoring unexpected DHCPACK");
 			return;
 		}
-		if (server_identifier.s_addr == INADDR_ANY &&
-		    dhcp_hdr->yiaddr.s_addr == INADDR_ANY) {
-			log_warnx("%s: did not receive server identifier or "
-			    "offered IP address", __func__);
+		if (server_identifier.s_addr == INADDR_ANY) {
+			log_warnx("%s: did not receive server identifier from "
+			    "%s", __func__, from);
+			return;
+		}
+		if (dhcp_hdr->yiaddr.s_addr != iface->requested_ip.s_addr) {
+			log_warnx("%s: ignoring DHCPACK for unexpected IP "
+			    "address from %s", __func__, from);
 			return;
 		}
 		if (lease_time == 0) {
@@ -1535,10 +1549,9 @@ state_transition(struct dhcpleased_iface *iface, enum if_state new_state)
 	    if_state_name[old_state], if_state_name[new_state],
 	    iface->timo.tv_sec);
 
-	if (iface->timo.tv_sec == -1) {
-		if (evtimer_pending(&iface->timer, NULL))
-			evtimer_del(&iface->timer);
-	} else
+	if (iface->timo.tv_sec == -1)
+		evtimer_del(&iface->timer);
+	else
 		evtimer_add(&iface->timer, &iface->timo);
 }
 

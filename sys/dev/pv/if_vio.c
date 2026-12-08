@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_vio.c,v 1.81 2026/06/23 14:40:40 bluhm Exp $	*/
+/*	$OpenBSD: if_vio.c,v 1.89 2026/12/08 07:38:05 sf Exp $	*/
 
 /*
  * Copyright (c) 2012 Stefan Fritsch, Alexander Fiveg.
@@ -672,6 +672,7 @@ negotiate:
 	if ((virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_TSO4) ||
 	     virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_TSO6)) &&
 	    (!virtio_has_feature(vsc, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS) ||
+	     !virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_CSUM) ||
 	     !virtio_has_feature(vsc, VIRTIO_NET_F_MRG_RXBUF))) {
 		/*
 		 * We only support VIRTIO_NET_F_GUEST_TSO4/6 if we also have
@@ -758,13 +759,14 @@ negotiate:
 	ifp->if_capabilities |= IFCAP_VLAN_MTU;
 	ifp->if_capabilities |= IFCAP_VLAN_HWOFFLOAD;
 #endif
-	if (virtio_has_feature(vsc, VIRTIO_NET_F_CSUM))
+	if (virtio_has_feature(vsc, VIRTIO_NET_F_CSUM)) {
 		ifp->if_capabilities |= IFCAP_CSUM_TCPv4|IFCAP_CSUM_UDPv4|
 		    IFCAP_CSUM_TCPv6|IFCAP_CSUM_UDPv6;
-	if (virtio_has_feature(vsc, VIRTIO_NET_F_HOST_TSO4))
-		ifp->if_capabilities |= IFCAP_TSOv4;
-	if (virtio_has_feature(vsc, VIRTIO_NET_F_HOST_TSO6))
-		ifp->if_capabilities |= IFCAP_TSOv6;
+		if (virtio_has_feature(vsc, VIRTIO_NET_F_HOST_TSO4))
+			ifp->if_capabilities |= IFCAP_TSOv4;
+		if (virtio_has_feature(vsc, VIRTIO_NET_F_HOST_TSO6))
+			ifp->if_capabilities |= IFCAP_TSOv6;
+	}
 
 	sc->sc_rx_mbuf_size = MCLBYTES;
 	if (virtio_has_feature(vsc, VIRTIO_NET_F_CTRL_GUEST_OFFLOADS) &&
@@ -784,19 +786,20 @@ negotiate:
 		if (device_mtu)
 			sc->sc_rx_mbuf_size = MAX(sc->sc_rx_mbuf_size,
 			    sc->sc_rx_mbuf_offset + device_mtu +
-			    sc->sc_hdr_size + ETHER_HDR_LEN);
+			    sc->sc_hdr_size + ETHER_HDR_LEN + EVL_ENCAPLEN);
 		ifp->if_hardmtu = MIN(ifp->if_hardmtu,
 		    sc->sc_rx_mbuf_size - sc->sc_rx_mbuf_offset -
-		    sc->sc_hdr_size - ETHER_HDR_LEN);
+		    sc->sc_hdr_size - ETHER_HDR_LEN - EVL_ENCAPLEN);
 	}
 
-	txsize = ifp->if_hardmtu + sc->sc_hdr_size + ETHER_HDR_LEN;
+	txsize = ifp->if_hardmtu + sc->sc_hdr_size + ETHER_HDR_LEN +
+	    EVL_ENCAPLEN;
 	if (virtio_has_feature(vsc, VIRTIO_NET_F_HOST_TSO4) ||
 	    virtio_has_feature(vsc, VIRTIO_NET_F_HOST_TSO6))
 		txsize = MAXMCLBYTES + sc->sc_hdr_size;
 
 	rxsize = ifp->if_hardmtu + sc->sc_rx_mbuf_offset +
-	    sc->sc_hdr_size + ETHER_HDR_LEN;
+	    sc->sc_hdr_size + ETHER_HDR_LEN + EVL_ENCAPLEN;
 	if (virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_TSO4) ||
 	    virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_TSO6))
 		rxsize = MAXMCLBYTES + sc->sc_rx_mbuf_offset +
@@ -1045,7 +1048,8 @@ vio_set_offloads(struct ifnet *ifp)
 		if (virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_CSUM))
 			SET(features, VIRTIO_NET_F_GUEST_CSUM);
 
-		if (ISSET(ifp->if_xflags, IFXF_LRO)) {
+		if (ISSET(ifp->if_xflags, IFXF_LRO) &&
+		    virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_CSUM)) {
 			if (virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_TSO4))
 				SET(features, VIRTIO_NET_F_GUEST_TSO4);
 			if (virtio_has_feature(vsc, VIRTIO_NET_F_GUEST_TSO6))
@@ -1104,7 +1108,11 @@ vio_stop(struct ifnet *ifp, int disable)
 		mtx_leave(&sc->sc_q[i].viq_rxmtx);
 	}
 
-	if (virtio_has_feature(vsc, VIRTIO_NET_F_CTRL_VQ))
+	/*
+	 * We cannot use virtio_has_feature() between virtio_reset and
+	 * virtio_reinit_start()
+	 */
+	if (sc->sc_ctl_vq != NULL)
 		vio_ctrl_wakeup(sc, RESET);
 	vio_tx_drain(sc);
 	if (disable)
@@ -1118,22 +1126,10 @@ vio_stop(struct ifnet *ifp, int disable)
 	if (virtio_has_feature(vsc, VIRTIO_NET_F_CTRL_VQ))
 		virtio_start_vq_intr(vsc, sc->sc_ctl_vq);
 	virtio_reinit_end(vsc);
-	if (virtio_has_feature(vsc, VIRTIO_NET_F_MQ))
-		vio_ctrl_mq(sc);
 	if (virtio_has_feature(vsc, VIRTIO_NET_F_CTRL_VQ))
 		vio_ctrl_wakeup(sc, FREE);
-}
-
-static inline uint16_t
-vio_cksum_update(uint32_t cksum, uint16_t paylen)
-{
-	/* Add payload length */
-	cksum += paylen;
-
-	/* Fold back to 16 bit */
-	cksum += cksum >> 16;
-
-	return (uint16_t)(cksum);
+	if (virtio_has_feature(vsc, VIRTIO_NET_F_MQ))
+		vio_ctrl_mq(sc);
 }
 
 void
@@ -1188,18 +1184,14 @@ vio_tx_offload(struct virtio_net_hdr *hdr, struct mbuf *m)
 	hdr->hdr_len = hdr->csum_start + ext.tcphlen;
 	hdr->gso_size = m->m_pkthdr.ph_mss;
 
+	ether_tso_cksum(&ext, ext.iplen - ext.iphlen);
+
 	if (ext.ip4)
 		hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV4;
 #ifdef INET6
 	else if (ext.ip6)
 		hdr->gso_type = VIRTIO_NET_HDR_GSO_TCPV6;
 #endif
-
-	/*
-	 * VirtIO-Net needs pseudo header cksum with IP-payload length for TSO
-	 */
-	ext.tcp->th_sum = vio_cksum_update(ext.tcp->th_sum,
-	    htons(ext.iplen - ext.iphlen));
 
 	tcpstat_add(tcps_outpkttso,
 	    (ext.paylen + m->m_pkthdr.ph_mss - 1) / m->m_pkthdr.ph_mss);
@@ -1445,7 +1437,7 @@ vio_add_rx_mbuf(struct vio_softc *sc, struct vio_queue *vioq, int i)
 	if (m == NULL)
 		return ENOBUFS;
 	vioq->viq_rxmbufs[i] = m;
-	m->m_len = m->m_pkthdr.len = m->m_ext.ext_size;
+	m->m_len = m->m_pkthdr.len = sc->sc_rx_mbuf_size;
 	m_adj(m, sc->sc_rx_mbuf_offset);
 	r = bus_dmamap_load_mbuf(sc->sc_virtio->sc_dmat,
 	    vioq->viq_rxdmamaps[i], m, BUS_DMA_READ|BUS_DMA_NOWAIT);
@@ -1606,9 +1598,17 @@ vio_rxeof(struct vio_queue *vioq)
 				    vioq->viq_ifiq->ifiq_idx;
 				SET(m->m_pkthdr.csum_flags, M_FLOWID);
 			}
-			if (virtio_has_feature(vsc, VIRTIO_NET_F_MRG_RXBUF))
+			if (virtio_has_feature(vsc, VIRTIO_NET_F_MRG_RXBUF)) {
+				if (hdr->num_buffers == 0) {
+					DPRINTF("%s: invalid num_buffers=0\n",
+					    __func__);
+					ifp->if_ierrors++;
+					m_freem(m0);
+					m0 = NULL;
+					continue;
+				}
 				bufs_left = hdr->num_buffers - 1;
-			else
+			} else
 				bufs_left = 0;
 		} else {
 			m->m_flags &= ~M_PKTHDR;
@@ -2064,7 +2064,7 @@ vio_ctrleof(struct virtqueue *vq)
 	s = splnet();
 again:
 	ret = virtio_dequeue(vsc, vq, &slot, NULL);
-	if (ret == ENOENT)
+	if (ret != 0)
 		goto out;
 	virtio_dequeue_commit(vq, slot);
 	r++;

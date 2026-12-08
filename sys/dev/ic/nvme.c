@@ -1,4 +1,4 @@
-/*	$OpenBSD: nvme.c,v 1.129 2026/06/30 16:24:33 jcs Exp $ */
+/*	$OpenBSD: nvme.c,v 1.132 2026/11/06 05:18:53 jmatthew Exp $ */
 
 /*
  * Copyright (c) 2014 David Gwynne <dlg@openbsd.org>
@@ -388,8 +388,8 @@ nvme_attach(struct nvme_softc *sc)
 #ifdef HIBERNATE
 	sc->sc_hib_q = nvme_q_alloc(sc, NVME_HIB_Q, 4, sc->sc_dstrd);
 	if (sc->sc_hib_q == NULL) {
-		printf("%s: unable to allocate hibernate io queue\n", DEVNAME(sc));
-		goto free_q;
+		printf("%s: unable to allocate hibernate io queue\n",
+		    DEVNAME(sc));
 	}
 #endif
 
@@ -472,10 +472,9 @@ nvme_resume(struct nvme_softc *sc)
 		return (1);
 	}
 
-	sc->sc_q = nvme_q_alloc(sc, NVME_IO_Q, 128, sc->sc_dstrd);
-	if (sc->sc_q == NULL) {
-		printf("%s: unable to allocate io q\n", DEVNAME(sc));
-		goto disable;
+	if (nvme_q_reset(sc, sc->sc_q) != 0) {
+		printf("%s: unable to reset io q\n", DEVNAME(sc));
+		goto free_q;
 	}
 
 	if (nvme_q_create(sc, sc->sc_q) != 0) {
@@ -489,7 +488,6 @@ nvme_resume(struct nvme_softc *sc)
 
 free_q:
 	nvme_q_free(sc, sc->sc_q);
-disable:
 	nvme_disable(sc);
 
 	return (1);
@@ -1318,7 +1316,7 @@ nvme_q_create(struct nvme_softc *sc, struct nvme_queue *q)
 	struct nvme_ccb *ccb;
 	int rv;
 
-	ccb = scsi_io_get(&sc->sc_iopool, 0);
+	ccb = nvme_ccb_get(sc);
 	KASSERT(ccb != NULL);
 
 	ccb->ccb_done = nvme_empty_done;
@@ -1351,7 +1349,7 @@ nvme_q_create(struct nvme_softc *sc, struct nvme_queue *q)
 		goto fail;
 
 fail:
-	scsi_io_put(&sc->sc_iopool, ccb);
+	nvme_ccb_put(sc, ccb);
 	return (rv);
 }
 
@@ -1362,7 +1360,7 @@ nvme_q_delete(struct nvme_softc *sc, struct nvme_queue *q)
 	struct nvme_ccb *ccb;
 	int rv;
 
-	ccb = scsi_io_get(&sc->sc_iopool, 0);
+	ccb = nvme_ccb_get(sc);
 	KASSERT(ccb != NULL);
 
 	ccb->ccb_done = nvme_empty_done;
@@ -1384,15 +1382,10 @@ nvme_q_delete(struct nvme_softc *sc, struct nvme_queue *q)
 	htolem16(&sqe.qid, q->q_id);
 
 	rv = nvme_poll(sc, sc->sc_admin_q, ccb, nvme_sqe_fill, NVME_TIMO_QOP);
-	if (rv != 0)
-		goto fail;
-
-	nvme_q_free(sc, q);
 
 fail:
-	scsi_io_put(&sc->sc_iopool, ccb);
+	nvme_ccb_put(sc, ccb);
 	return (rv);
-
 }
 
 void
@@ -1751,7 +1744,9 @@ nvme_hibernate_io(dev_t dev, daddr_t blkno, vaddr_t addr, size_t size,
 		disk = disk_lookup(&sd_cd, DISKUNIT(dev));
 		scsibus = disk->dv_parent;
 		my->sc = (struct nvme_softc *)disk->dv_parent->dv_parent;
-
+		if (my->sc->sc_hib_q == NULL)
+			return ENXIO;
+		
 		/* find scsi_link, which tells us the target */
 		my->nsid = 0;
 		bus_sc = (struct scsibus_softc *)scsibus;

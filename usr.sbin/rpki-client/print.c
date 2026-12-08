@@ -1,4 +1,4 @@
-/*	$OpenBSD: print.c,v 1.79 2026/07/07 13:38:54 claudio Exp $ */
+/*	$OpenBSD: print.c,v 1.86 2026/12/06 19:22:36 job Exp $ */
 /*
  * Copyright (c) 2021 Claudio Jeker <claudio@openbsd.org>
  * Copyright (c) 2019 Kristaps Dzonsons <kristaps@bsd.lv>
@@ -136,9 +136,10 @@ tal_print(const struct tal *p)
 	free(ski);
 }
 
-void
-x509_print(const X509 *x)
+static void
+x509_print(const struct cert *cert)
 {
+	const X509		*x = cert->x509;
 	const ASN1_INTEGER	*xserial;
 	const X509_NAME		*xissuer;
 	char			*issuer = NULL;
@@ -290,9 +291,11 @@ cert_print(const struct cert *p)
 		json_do_string("ski", p->ski);
 		if (p->aki != NULL)
 			json_do_string("aki", p->aki);
-		x509_print(p->x509);
+		x509_print(p);
 		if (p->aia != NULL)
 			json_do_string("aia", p->aia);
+		if (p->crldp != NULL)
+			json_do_string("crldp", p->crldp);
 		if (p->mft != NULL)
 			json_do_string("manifest", p->mft);
 		if (p->repo != NULL)
@@ -311,9 +314,11 @@ cert_print(const struct cert *p)
 		if (p->aki != NULL)
 			printf("Authority key identifier: %s\n",
 			    pretty_key_id(p->aki));
-		x509_print(p->x509);
+		x509_print(p);
 		if (p->aia != NULL)
 			printf("Authority info access:    %s\n", p->aia);
+		if (p->crldp != NULL)
+			printf("CRL Distribution Point:   %s\n", p->crldp);
 		if (p->mft != NULL)
 			printf("Manifest:                 %s\n", p->mft);
 		if (p->repo != NULL)
@@ -458,7 +463,7 @@ mft_print(const struct cert *c, const struct mft *p)
 	if (outformats & FORMAT_JSON) {
 		json_do_string("type", "manifest");
 		json_do_string("ski", c->ski);
-		x509_print(c->x509);
+		x509_print(c);
 		json_do_string("aki", c->aki);
 		json_do_string("aia", c->aia);
 		json_do_string("sia", c->signedobj);
@@ -471,7 +476,7 @@ mft_print(const struct cert *c, const struct mft *p)
 	} else {
 		printf("Subject key identifier:   %s\n", pretty_key_id(c->ski));
 		printf("Authority key identifier: %s\n", pretty_key_id(c->aki));
-		x509_print(c->x509);
+		x509_print(c);
 		printf("Authority info access:    %s\n", c->aia);
 		printf("Subject info access:      %s\n", c->signedobj);
 		printf("Manifest number:          %s\n", p->seqnum);
@@ -486,9 +491,8 @@ mft_print(const struct cert *c, const struct mft *p)
 	if (outformats & FORMAT_JSON)
 		json_do_array("filesandhashes");
 	for (i = 0; i < p->filesz; i++) {
-		if (base64_encode(p->files[i].hash, sizeof(p->files[i].hash),
-		    &hash) == -1)
-			errx(1, "base64_encode failure");
+		base64_encode(p->files[i].hash, sizeof(p->files[i].hash),
+		    &hash);
 
 		if (outformats & FORMAT_JSON) {
 			json_do_object("filehash", 1);
@@ -517,18 +521,19 @@ roa_print(const struct cert *c, const struct roa *p)
 	if (outformats & FORMAT_JSON) {
 		json_do_string("type", "roa");
 		json_do_string("ski", c->ski);
-		x509_print(c->x509);
+		x509_print(c);
 		json_do_string("aki", c->aki);
 		json_do_string("aia", c->aia);
 		json_do_string("sia", c->signedobj);
 		json_do_int("signing_time", p->signtime);
 		json_do_int("valid_since", c->notbefore);
 		json_do_int("valid_until", c->notafter);
+		json_do_bool("noncanonical", p->noncanonical);
 		if (p->expires)
 			json_do_int("expires", p->expires);
 	} else {
 		printf("Subject key identifier:   %s\n", pretty_key_id(c->ski));
-		x509_print(c->x509);
+		x509_print(c);
 		printf("Authority key identifier: %s\n", pretty_key_id(c->aki));
 		printf("Authority info access:    %s\n", c->aia);
 		printf("Subject info access:      %s\n", c->signedobj);
@@ -550,62 +555,18 @@ roa_print(const struct cert *c, const struct roa *p)
 			json_do_string("prefix", buf);
 			json_do_uint("asid", p->asid);
 			json_do_uint("maxlen", p->ips[i].maxlength);
+			json_do_bool("superfluous_maxlen",
+			    p->ips[i].superfluous);
 			json_do_end();
 		} else {
+			const char *superfluous = "";
+
 			if (i > 0)
 				printf("%26s", "");
-			printf("%s maxlen: %hhu\n", buf, p->ips[i].maxlength);
-		}
-	}
-	if (outformats & FORMAT_JSON)
-		json_do_end();
-}
-
-void
-spl_print(const struct cert *c, const struct spl *s)
-{
-	char	 buf[128];
-	size_t	 i;
-
-	if (outformats & FORMAT_JSON) {
-		json_do_string("type", "spl");
-		json_do_string("ski", c->ski);
-		x509_print(c->x509);
-		json_do_string("aki", c->aki);
-		json_do_string("aia", c->aia);
-		json_do_string("sia", c->signedobj);
-		json_do_int("signing_time", s->signtime);
-		json_do_int("valid_since", c->notbefore);
-		json_do_int("valid_until", c->notafter);
-		if (s->expires)
-			json_do_int("expires", s->expires);
-		json_do_uint("asid", s->asid);
-	} else {
-		printf("Subject key identifier:   %s\n", pretty_key_id(c->ski));
-		x509_print(c->x509);
-		printf("Authority key identifier: %s\n", pretty_key_id(c->aki));
-		printf("Authority info access:    %s\n", c->aia);
-		printf("Subject info access:      %s\n", c->signedobj);
-		printf("Signing time:             %s\n", time2str(s->signtime));
-		printf("SPL not before:           %s\n",
-		    time2str(c->notbefore));
-		printf("SPL not after:            %s\n", time2str(c->notafter));
-		printf("asID:                     %u\n", s->asid);
-		printf("Originated IP Prefixes:   ");
-	}
-
-	if (outformats & FORMAT_JSON)
-		json_do_array("prefixes");
-	for (i = 0; i < s->num_prefixes; i++) {
-		ip_addr_print(&s->prefixes[i].prefix, s->prefixes[i].afi, buf,
-		    sizeof(buf));
-
-		if (outformats & FORMAT_JSON) {
-			json_do_string("prefix", buf);
-		} else {
-			if (i > 0)
-				printf("%26s", "");
-			printf("%s\n", buf);
+			if (p->ips[i].superfluous)
+				superfluous = " (superfluous maxlen)";
+			printf("%s maxlen: %hhu%s\n", buf, p->ips[i].maxlength,
+			    superfluous);
 		}
 	}
 	if (outformats & FORMAT_JSON)
@@ -621,7 +582,7 @@ rsc_print(const struct cert *c, const struct rsc *p)
 	if (outformats & FORMAT_JSON) {
 		json_do_string("type", "rsc");
 		json_do_string("ski", c->ski);
-		x509_print(c->x509);
+		x509_print(c);
 		json_do_string("aki", c->aki);
 		json_do_string("aia", c->aia);
 		json_do_int("signing_time", p->signtime);
@@ -633,7 +594,7 @@ rsc_print(const struct cert *c, const struct rsc *p)
 	} else {
 		printf("Subject key identifier:   %s\n", pretty_key_id(c->ski));
 		printf("Authority key identifier: %s\n", pretty_key_id(c->aki));
-		x509_print(c->x509);
+		x509_print(c);
 		printf("Authority info access:    %s\n", c->aia);
 		printf("Signing time:             %s\n", time2str(p->signtime));
 		printf("RSC not before:           %s\n",
@@ -652,9 +613,8 @@ rsc_print(const struct cert *c, const struct rsc *p)
 		printf("Filenames and hashes:     ");
 
 	for (i = 0; i < p->num_files; i++) {
-		if (base64_encode(p->files[i].hash, sizeof(p->files[i].hash),
-		    &hash) == -1)
-			errx(1, "base64_encode failure");
+		base64_encode(p->files[i].hash, sizeof(p->files[i].hash),
+		    &hash);
 
 		if (outformats & FORMAT_JSON) {
 			json_do_object("filehash", 1);
@@ -686,7 +646,7 @@ aspa_print(const struct cert *c, const struct aspa *p)
 	if (outformats & FORMAT_JSON) {
 		json_do_string("type", "aspa");
 		json_do_string("ski", c->ski);
-		x509_print(c->x509);
+		x509_print(c);
 		json_do_string("aki", c->aki);
 		json_do_string("aia", c->aia);
 		json_do_string("sia", c->signedobj);
@@ -699,7 +659,7 @@ aspa_print(const struct cert *c, const struct aspa *p)
 		json_do_array("providers");
 	} else {
 		printf("Subject key identifier:   %s\n", pretty_key_id(c->ski));
-		x509_print(c->x509);
+		x509_print(c);
 		printf("Authority key identifier: %s\n", pretty_key_id(c->aki));
 		printf("Authority info access:    %s\n", c->aia);
 		printf("Subject info access:      %s\n", c->signedobj);
@@ -720,85 +680,6 @@ aspa_print(const struct cert *c, const struct aspa *p)
 			printf("AS: %u\n", p->providers[i]);
 		}
 	}
-
-	if (outformats & FORMAT_JSON)
-		json_do_end();
-}
-
-static void
-takey_print(char *name, const struct takey *t)
-{
-	char	*spki = NULL;
-	size_t	 i, j = 0;
-
-	if (base64_encode(t->pubkey, t->pubkeysz, &spki) != 0)
-		errx(1, "base64_encode failed in %s", __func__);
-
-	if (outformats & FORMAT_JSON) {
-		json_do_object("takey", 0);
-		json_do_string("name", name);
-		json_do_array("comments");
-		for (i = 0; i < t->num_comments; i++)
-			json_do_string("comment", t->comments[i]);
-		json_do_end();
-		json_do_array("uris");
-		for (i = 0; i < t->num_uris; i++)
-			json_do_string("uri", t->uris[i]);
-		json_do_end();
-		json_do_string("spki", spki);
-		json_do_end();
-	} else {
-		printf("TAL derived from the '%s' Trust Anchor Key:\n\n", name);
-
-		for (i = 0; i < t->num_comments; i++)
-			printf("\t# %s\n", t->comments[i]);
-		for (i = 0; i < t->num_uris; i++)
-			printf("\t%s\n", t->uris[i]);
-		printf("\n\t");
-		for (i = 0; i < strlen(spki); i++) {
-			printf("%c", spki[i]);
-			if ((++j % 64) == 0)
-				printf("\n\t");
-		}
-		printf("\n\n");
-	}
-
-	free(spki);
-}
-
-void
-tak_print(const struct cert *c, const struct tak *p)
-{
-	if (outformats & FORMAT_JSON) {
-		json_do_string("type", "tak");
-		json_do_string("ski", c->ski);
-		x509_print(c->x509);
-		json_do_string("aki", c->aki);
-		json_do_string("aia", c->aia);
-		json_do_string("sia", c->signedobj);
-		json_do_int("signing_time", p->signtime);
-		json_do_int("valid_since", c->notbefore);
-		json_do_int("valid_until", c->notafter);
-		if (p->expires)
-			json_do_int("expires", p->expires);
-		json_do_array("takeys");
-	} else {
-		printf("Subject key identifier:   %s\n", pretty_key_id(c->ski));
-		x509_print(c->x509);
-		printf("Authority key identifier: %s\n", pretty_key_id(c->aki));
-		printf("Authority info access:    %s\n", c->aia);
-		printf("Subject info access:      %s\n", c->signedobj);
-		printf("Signing time:             %s\n", time2str(p->signtime));
-		printf("TAK not before:           %s\n",
-		    time2str(c->notbefore));
-		printf("TAK not after:            %s\n", time2str(c->notafter));
-	}
-
-	takey_print("current", p->current);
-	if (p->predecessor != NULL)
-		takey_print("predecessor", p->predecessor);
-	if (p->successor != NULL)
-		takey_print("successor", p->successor);
 
 	if (outformats & FORMAT_JSON)
 		json_do_end();
@@ -850,9 +731,7 @@ print_ccr_mftstate(struct ccr *ccr)
 	for (idx = 0; idx < ccr_mfts_num; idx++) {
 		ccr_mft = ccr_mfts[idx];
 
-		if (base64_encode(ccr_mft->hash, SHA256_DIGEST_LENGTH, &hash)
-		    == -1)
-			errx(1, "base64_encode");
+		base64_encode(ccr_mft->hash, SHA256_DIGEST_LENGTH, &hash);
 		aki = hex_encode(ccr_mft->aki, SHA_DIGEST_LENGTH);
 
 		if (outformats & FORMAT_JSON) {

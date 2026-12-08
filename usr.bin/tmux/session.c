@@ -1,4 +1,4 @@
-/* $OpenBSD: session.c,v 1.107 2026/08/05 07:35:35 nicm Exp $ */
+/* $OpenBSD: session.c,v 1.112 2026/12/07 11:17:14 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -227,6 +227,7 @@ session_destroy(struct session *s, int notify, const char *from)
 
 	free((void *)s->cwd);
 
+	options_free_monitors(s->options);
 	session_remove_ref(s, __func__);
 }
 
@@ -278,7 +279,7 @@ session_update_activity(struct session *s, struct timeval *from)
 struct session *
 session_next_session(struct session *s, struct sort_criteria *sort_crit)
 {
-	struct session	**l;
+	struct session	**l, *next;
 	u_int		  n, i;
 
 	if (RB_EMPTY(&sessions) || !session_alive(s))
@@ -294,14 +295,16 @@ session_next_session(struct session *s, struct sort_criteria *sort_crit)
 	i++;
 	if (i == n)
 		i = 0;
-	return (l[i]);
+	next = l[i];
+	free(l);
+	return (next);
 }
 
 /* Find the previous usable session. */
 struct session *
 session_previous_session(struct session *s, struct sort_criteria *sort_crit)
 {
-	struct session	**l;
+	struct session	**l, *prev;
 	u_int		  n, i;
 
 	if (RB_EMPTY(&sessions) || !session_alive(s))
@@ -317,7 +320,9 @@ session_previous_session(struct session *s, struct sort_criteria *sort_crit)
 	if (i == 0)
 		i = n;
 	i--;
-	return (l[i]);
+	prev = l[i];
+	free(l);
+	return (prev);
 }
 
 /* Attach a window to a session. */
@@ -338,10 +343,17 @@ session_attach(struct session *s, struct window *w, int idx, char **cause)
 	return (wl);
 }
 
-/* Detach a window from a session. */
+/*
+ * Detach a window from a session. Returns 1 if the window has not been
+ * detached - the caller must destroy the session.
+ */
 int
 session_detach(struct session *s, struct winlink *wl)
 {
+	if (RB_MIN(winlinks, &s->windows) == wl &&
+	    RB_MAX(winlinks, &s->windows) == wl)
+		return (1);
+
 	if (s->curw == wl &&
 	    session_last(s) != 0 &&
 	    session_previous(s, 0) != 0)
@@ -354,8 +366,6 @@ session_detach(struct session *s, struct winlink *wl)
 
 	session_group_synchronize_from(s);
 
-	if (RB_EMPTY(&s->windows))
-		return (1);
 	return (0);
 }
 
@@ -510,6 +520,7 @@ session_set_current(struct session *s, struct winlink *wl)
 	winlink_stack_remove(&s->lastw, wl);
 	winlink_stack_push(&s->lastw, s->curw);
 	s->curw = wl;
+	wl->window->flags |= WINDOW_UPDATEPOINTER;
 	if (options_get_number(global_options, "focus-events")) {
 		if (old != NULL)
 			window_update_focus(old->window);
@@ -744,14 +755,21 @@ session_renumber_windows(struct session *s)
 	struct winlink		*wl, *wl1, *wl_new;
 	struct winlinks		 old_wins;
 	struct winlink_stack	 old_lastw;
+	u_int			 n;
 	int			 new_idx, new_curw_idx, marked_idx = -1;
+
+	/* Start renumbering from the base-index if it's set. */
+	new_idx = options_get_number(s->options, "base-index");
+
+	/* Leave the indexes alone if they do not all fit from there. */
+	n = winlink_count(&s->windows);
+	if (n > (u_int)INT_MAX - (u_int)new_idx + 1)
+		return;
 
 	/* Save and replace old window list. */
 	memcpy(&old_wins, &s->windows, sizeof old_wins);
 	RB_INIT(&s->windows);
 
-	/* Start renumbering from the base-index if it's set. */
-	new_idx = options_get_number(s->options, "base-index");
 	new_curw_idx = 0;
 
 	/* Go through the winlinks and assign new indexes. */
@@ -766,7 +784,8 @@ session_renumber_windows(struct session *s)
 		if (wl == s->curw)
 			new_curw_idx = wl_new->idx;
 
-		new_idx++;
+		if (RB_NEXT(winlinks, &old_wins, wl) != NULL)
+			new_idx++;
 	}
 
 	/* Fix the stack of last windows now. */

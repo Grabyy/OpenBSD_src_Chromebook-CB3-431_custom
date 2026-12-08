@@ -1,4 +1,4 @@
-/*	$OpenBSD: rrdp_notification.c,v 1.25 2026/08/06 13:18:22 claudio Exp $ */
+/*	$OpenBSD: rrdp_notification.c,v 1.29 2026/11/24 22:01:19 claudio Exp $ */
 /*
  * Copyright (c) 2020 Nils Fisher <nils_fisher@hotmail.com>
  * Copyright (c) 2021 Claudio Jeker <claudio@openbsd.org>
@@ -122,6 +122,8 @@ check_delta(struct notification_xml *nxml)
 			return 0;
 		serial = d->serial;
 	}
+	if (serial != 0 && serial != nxml->serial)
+		return 0;
 	return 1;
 }
 
@@ -236,7 +238,9 @@ start_snapshot_elem(struct notification_xml *nxml, const char **attr)
 				continue;
 			}
 		}
-		if (strcmp("hash", attr[i]) == 0 && hasHash++ == 0) {
+		if (strcmp("hash", attr[i]) == 0 &&
+		    strlen(attr[i + 1]) == 2 * SHA256_DIGEST_LENGTH &&
+		    hasHash++ == 0) {
 			if (hex_decode(attr[i + 1], nxml->snapshot_hash,
 			    sizeof(nxml->snapshot_hash)) == 0)
 				continue;
@@ -282,7 +286,9 @@ start_delta_elem(struct notification_xml *nxml, const char **attr)
 				continue;
 			}
 		}
-		if (strcmp("hash", attr[i]) == 0 && hasHash++ == 0) {
+		if (strcmp("hash", attr[i]) == 0 &&
+		    strlen(attr[i + 1]) == 2 * SHA256_DIGEST_LENGTH &&
+		    hasHash++ == 0) {
 			if (hex_decode(attr[i + 1], delta_hash,
 			    sizeof(delta_hash)) == 0)
 				continue;
@@ -556,6 +562,9 @@ notification_done(struct notification_xml *nxml, char *last_mod)
 
 	/* first possible delta is no match */
 	if (nxml->repository->serial + 1 != TAILQ_FIRST(&nxml->delta_q)->serial)
+		goto snapshot;
+	/* last delta must reach the notification serial */
+	if (nxml->serial != TAILQ_LAST(&nxml->delta_q, delta_q)->serial)
 		goto snapshot;
 
 	/* update via delta possible */

@@ -1,4 +1,4 @@
-/*	$OpenBSD: output.c,v 1.47 2026/07/15 07:53:06 tb Exp $ */
+/*	$OpenBSD: output.c,v 1.50 2026/10/31 16:21:26 job Exp $ */
 /*
  * Copyright (c) 2019 Theo de Raadt <deraadt@openbsd.org>
  *
@@ -164,6 +164,17 @@ outputfiles(struct validation_data *vd, struct stats *st, int exit_code)
 		}
 	}
 
+	/* The output functions after this do not need filesystem access */
+	if (pledge("stdio", NULL) == -1)
+		err(1, "pledge");
+
+	if ((outformats & FORMAT_RTRX) && exit_code == 0) {
+		if (output_rtrx(NULL, vd, st) != 0) {
+			warn("unix socket for rtrx format failed");
+			rc = 1;
+		}
+	}
+
 	return rc;
 }
 
@@ -274,14 +285,17 @@ outputheader(FILE *out, struct validation_data *vd, struct stats *st)
 	    "# Route Origin Authorizations: %u (%u failed parse, %u invalid)\n"
 	    "# BGPsec Router Certificates: %u\n"
 	    "# Certificates: %u (%u invalid, %u non-functional, %u sync "
-	    "deferred)\n", hn, tbuf, (long long)st->elapsed_time.tv_sec,
+	    "deferred, %u unconfirmed, %u bad)\n", hn, tbuf,
+	    (long long)st->elapsed_time.tv_sec,
 	    (long long)st->user_time.tv_sec, (long long)st->system_time.tv_sec,
 	    vd->ccr.mfts_hash, vd->ccr.vrps_hash, vd->ccr.vaps_hash,
 	    st->repo_tal_stats.roas, st->repo_tal_stats.roas_fail,
 	    st->repo_tal_stats.roas_invalid, st->repo_tal_stats.brks,
 	    st->repo_tal_stats.certs, st->repo_tal_stats.certs_fail,
 	    st->repo_tal_stats.certs_nonfunc,
-	    st->repo_tal_stats.certs_nonfunc_deferred) < 0)
+	    st->repo_tal_stats.certs_nonfunc_deferred,
+	    st->repo_tal_stats.certs_unconfirmed,
+	    st->repo_tal_stats.certs_bad) < 0)
 		return -1;
 
 	if (fprintf(out,

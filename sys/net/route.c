@@ -1,4 +1,4 @@
-/*	$OpenBSD: route.c,v 1.451 2026/04/22 15:17:43 claudio Exp $	*/
+/*	$OpenBSD: route.c,v 1.453 2026/12/07 05:36:37 gnezdo Exp $	*/
 /*	$NetBSD: route.c,v 1.14 1996/02/13 22:00:46 christos Exp $	*/
 
 /*
@@ -147,8 +147,6 @@
 
 /* Give some jitter to hash, to avoid synchronization between routers. */
 static uint32_t		rt_hashjitter;
-
-extern unsigned int	rtmap_limit;
 
 struct cpumem	*rtcounters;
 int		 rttrash;	/* [a] routes not in table but not freed */
@@ -1464,9 +1462,10 @@ rt_ifa_purge(struct ifaddr *ifa)
 
 	KASSERT(ifp != NULL);
 
-	for (rtableid = 0; rtableid < rtmap_limit; rtableid++) {
+	for (rtableid = 0; rtableid <= rt_tableid_max; rtableid++) {
 		/* skip rtables that are not in the rdomain of the ifp */
-		if (rtable_l2(rtableid) != ifp->if_rdomain)
+		if (!rtable_exists(rtableid) ||
+		    rtable_l2(rtableid) != ifp->if_rdomain)
 			continue;
 
 		do {
@@ -1565,14 +1564,18 @@ rt_timer_queue_change(struct rttimer_queue *rtq, int timeout)
 void
 rt_timer_queue_flush(struct rttimer_queue *rtq)
 {
-	struct rttimer		*r;
+	struct rttimer		*r, *nr;
 	TAILQ_HEAD(, rttimer)	 rttlist;
 
 	NET_ASSERT_LOCKED();
 
 	TAILQ_INIT(&rttlist);
 	mtx_enter(&rttimer_mtx);
-	while ((r = TAILQ_FIRST(&rtq->rtq_head)) != NULL) {
+	TAILQ_FOREACH_SAFE(r, &rtq->rtq_head, rtt_next, nr) {
+		if (timeout_del(&r->rtt_timeout) == 0) {
+			/* timeout fired, so rt_timer_timer will do the cleanup */
+			continue;
+		}
 		LIST_REMOVE(r, rtt_link);
 		TAILQ_REMOVE(&rtq->rtq_head, r, rtt_next);
 		TAILQ_INSERT_TAIL(&rttlist, r, rtt_next);
@@ -1886,9 +1889,10 @@ rt_if_track(struct ifnet *ifp)
 	struct rtentry *rt = NULL;
 	int i, error = 0;
 
-	for (rtableid = 0; rtableid < rtmap_limit; rtableid++) {
+	for (rtableid = 0; rtableid <= rt_tableid_max; rtableid++) {
 		/* skip rtables that are not in the rdomain of the ifp */
-		if (rtable_l2(rtableid) != ifp->if_rdomain)
+		if (!rtable_exists(rtableid) ||
+		    rtable_l2(rtableid) != ifp->if_rdomain)
 			continue;
 		for (i = 1; i <= AF_MAX; i++) {
 			if (!rtable_mpath_capable(rtableid, i))

@@ -82,7 +82,7 @@ deduce_personality(char *argv[])
 	if (i != NULL)
 		argv0 = i + 1;
 
-#if defined(_WIN32) || defined(_WIN64)
+#if defined(_WIN32) || defined(_WIN64) || defined(__OS2__)
 	i = strrchr(argv0, '\\');
 	if (i != NULL)
 		argv0 = i + 1;
@@ -151,6 +151,7 @@ usage(void)
 	printf("  --print-errors                    ensure all errors are printed\n");
 	printf("  --short-errors                    be less verbose about some errors\n");
 	printf("  --silence-errors                  explicitly be silent about errors\n");
+	printf("  --debug                           print non-fatal warnings and debugging messages\n");
 	printf("  --list-all                        list all known packages\n");
 	printf("  --list-package-names              list all known package names\n");
 #ifndef PKGCONF_LITE
@@ -219,6 +220,7 @@ usage(void)
 	printf("  --modversion                      print the specified module's version to stdout\n");
 	printf("  --internal-cflags                 do not filter 'internal' cflags from output\n");
 	printf("  --license                         print the specified module's license to stdout if known\n");
+	printf("  --license-file                    print the specified module's license file location to stdout if known\n");
 	printf("  --link-abi                        print the link ABIs (e.g. c, c++) the module must be linked against\n");
 	printf("  --source                          print the specified module's source code location to stdout if known\n");
 	printf("  --exists-cflags                   add -DHAVE_FOO fragments to cflags for each found module\n");
@@ -269,7 +271,7 @@ main(int argc, char *argv[])
 		return EXIT_FAILURE;
 	}
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__OS2__)
 	/* When running regression tests in cygwin, and building native
 	 * executable, tests fail unless native executable outputs unix
 	 * line endings.  Come to think of it, this will probably help

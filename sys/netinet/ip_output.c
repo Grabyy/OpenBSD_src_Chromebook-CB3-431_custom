@@ -1,4 +1,4 @@
-/*	$OpenBSD: ip_output.c,v 1.420 2026/08/05 09:43:19 bluhm Exp $	*/
+/*	$OpenBSD: ip_output.c,v 1.424 2026/12/07 20:13:43 jan Exp $	*/
 /*	$NetBSD: ip_output.c,v 1.28 1996/02/13 23:43:07 christos Exp $	*/
 
 /*
@@ -79,7 +79,6 @@ int ip_pcbopts(struct mbuf **, struct mbuf *);
 int ip_multicast_if(struct ip_mreqn *, u_int, unsigned int *);
 int ip_setmoptions(int, struct ip_moptions **, struct mbuf *, u_int);
 void ip_mloopback(struct ifnet *, struct mbuf *, struct sockaddr_in *);
-static u_int16_t in_cksum_phdr(u_int32_t, u_int32_t, u_int32_t);
 void in_delayed_cksum(struct mbuf *);
 
 int ip_output_ipsec_lookup(struct mbuf *m, int hlen,
@@ -407,13 +406,13 @@ reroute:
 		goto done;
 	ip = mtod(m, struct ip *);
 	hlen = ip->ip_hl << 2;
-	if ((m->m_pkthdr.pf.flags & (PF_TAG_REROUTE | PF_TAG_GENERATED)) ==
-	    (PF_TAG_REROUTE | PF_TAG_GENERATED))
+	if ((m->m_pkthdr.pf.flags & (PF_FLAG_REROUTE | PF_FLAG_GENERATED)) ==
+	    (PF_FLAG_REROUTE | PF_FLAG_GENERATED))
 		/* already rerun the route lookup, go on */
-		m->m_pkthdr.pf.flags &= ~(PF_TAG_GENERATED | PF_TAG_REROUTE);
-	else if (m->m_pkthdr.pf.flags & PF_TAG_REROUTE) {
+		m->m_pkthdr.pf.flags &= ~(PF_FLAG_GENERATED | PF_FLAG_REROUTE);
+	else if (m->m_pkthdr.pf.flags & PF_FLAG_REROUTE) {
 		/* tag as generated to skip over pf_test on rerun */
-		m->m_pkthdr.pf.flags |= PF_TAG_GENERATED;
+		m->m_pkthdr.pf.flags |= PF_FLAG_GENERATED;
 		if (ro == &iproute)
 			rtfree(ro->ro_rt);
 		ro = NULL;
@@ -597,7 +596,7 @@ ip_output_ipsec_send(struct tdb *tdb, struct mbuf *m, struct route *ro,
 	if (m == NULL)
 		return 0;
 	/*
-	 * PF_TAG_REROUTE handling or not...
+	 * PF_FLAG_REROUTE handling or not...
 	 * Packet is entering IPsec so the routing is
 	 * already overruled by the IPsec policy.
 	 * Until now the change was not reconsidered.
@@ -1784,16 +1783,14 @@ in_hdr_cksum_out(struct mbuf *m, struct ifnet *ifp)
  *	Compute significant parts of the IPv4 checksum pseudo-header
  *	for use in a delayed TCP/UDP checksum calculation.
  */
-static u_int16_t
-in_cksum_phdr(u_int32_t src, u_int32_t dst, u_int32_t lenproto)
+uint16_t
+in_cksum_phdr(uint32_t src, uint32_t dst, uint32_t lenproto)
 {
 	u_int32_t sum;
 
-	sum = lenproto +
-	      (u_int16_t)(src >> 16) +
-	      (u_int16_t)(src /*& 0xffff*/) +
-	      (u_int16_t)(dst >> 16) +
-	      (u_int16_t)(dst /*& 0xffff*/);
+	sum = (u_int16_t)(lenproto >> 16) + (u_int16_t)(lenproto /*& 0xffff*/) +
+	      (u_int16_t)(src >> 16) + (u_int16_t)(src /*& 0xffff*/) +
+	      (u_int16_t)(dst >> 16) + (u_int16_t)(dst /*& 0xffff*/);
 
 	sum = (u_int16_t)(sum >> 16) + (u_int16_t)(sum /*& 0xffff*/);
 
@@ -1846,17 +1843,20 @@ in_proto_cksum_out(struct mbuf *m, struct ifnet *ifp)
 {
 	struct ip *ip = mtod(m, struct ip *);
 
+	/*
+	 * TSO packets need non-standard pseudo checksums.
+	 * The interface will handle it later.
+	 */
+	if (ISSET(m->m_pkthdr.csum_flags, M_TCP_TSO))
+		return;
+
 	/* some hw and in_delayed_cksum need the pseudo header cksum */
 	if (m->m_pkthdr.csum_flags &
 	    (M_TCP_CSUM_OUT|M_UDP_CSUM_OUT|M_ICMP_CSUM_OUT)) {
 		u_int16_t csum = 0, offset;
 
 		offset = ip->ip_hl << 2;
-		if (ISSET(m->m_pkthdr.csum_flags, M_TCP_TSO) &&
-		    in_ifcap_cksum(m, ifp, IFCAP_TSOv4)) {
-			csum = in_cksum_phdr(ip->ip_src.s_addr,
-			    ip->ip_dst.s_addr, htonl(ip->ip_p));
-		} else if (ISSET(m->m_pkthdr.csum_flags,
+		if (ISSET(m->m_pkthdr.csum_flags,
 		    M_TCP_CSUM_OUT|M_UDP_CSUM_OUT)) {
 			csum = in_cksum_phdr(ip->ip_src.s_addr,
 			    ip->ip_dst.s_addr, htonl(ntohs(ip->ip_len) -

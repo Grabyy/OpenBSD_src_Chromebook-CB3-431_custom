@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_vxlan.c,v 1.107 2026/06/22 06:32:47 deraadt Exp $ */
+/*	$OpenBSD: if_vxlan.c,v 1.109 2026/11/15 04:03:06 dlg Exp $ */
 
 /*
  * Copyright (c) 2021 David Gwynne <dlg@openbsd.org>
@@ -1289,8 +1289,7 @@ vxlan_set_rdomain(struct vxlan_softc *sc, const struct ifreq *ifr)
 {
 	struct ifnet *ifp = &sc->sc_ac.ac_if;
 
-	if (ifr->ifr_rdomainid < 0 ||
-	    ifr->ifr_rdomainid > RT_TABLEID_MAX)
+	if (ifr->ifr_rdomainid < 0)
 		return (EINVAL);
 	if (!rtable_exists(ifr->ifr_rdomainid))
 		return (EADDRNOTAVAIL);
@@ -1581,6 +1580,11 @@ vxlan_set_parent(struct vxlan_softc *sc, const struct if_parent *p)
 	ifp0 = if_unit(p->ifp_parent);
 	if (ifp0 == NULL)
 		return (ENXIO);
+
+	if (ifp0 == ifp) {
+		error = EINVAL;
+		goto put;
+	}
 
 	if (!ISSET(ifp0->if_flags, IFF_MULTICAST)) {
 		error = ENXIO;

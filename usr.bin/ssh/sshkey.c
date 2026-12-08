@@ -1,4 +1,4 @@
-/* $OpenBSD: sshkey.c,v 1.163 2026/06/29 01:58:29 djm Exp $ */
+/* $OpenBSD: sshkey.c,v 1.172 2026/12/06 01:24:14 djm Exp $ */
 /*
  * Copyright (c) 2000, 2001 Markus Friedl.  All rights reserved.
  * Copyright (c) 2008 Alexander von Gernler.  All rights reserved.
@@ -69,7 +69,8 @@
 #define AUTH_MAGIC		"openssh-key-v1"
 #define SALT_LEN		16
 #define DEFAULT_CIPHERNAME	"aes256-ctr"
-#define	DEFAULT_ROUNDS		24
+#define	DEFAULT_ROUNDS		32
+#define	MAX_KDF_ROUNDS		(1<<20)
 
 /*
  * Constants relating to "shielding" support; protection of keys expected
@@ -80,7 +81,8 @@
 #define SSHKEY_SHIELD_PREKEY_HASH	SSH_DIGEST_SHA512
 
 static int sshkey_from_blob_internal(struct sshbuf *buf,
-    struct sshkey **keyp, int allow_cert);
+    struct sshkey **keyp, int allow_cert,
+    const char *alg_allowlist, const char *ca_sigalg_allowlist);
 
 /* Supported key types */
 extern const struct sshkey_impl sshkey_ed25519_impl;
@@ -90,10 +92,16 @@ extern const struct sshkey_impl sshkey_ed25519_sk_cert_impl;
 extern const struct sshkey_impl sshkey_mldsa44_ed25519_impl;
 extern const struct sshkey_impl sshkey_mldsa44_ed25519_cert_impl;
 #ifdef WITH_OPENSSL
+extern const struct sshkey_impl sshkey_mldsa87_p384_impl;
+extern const struct sshkey_impl sshkey_mldsa87_p384_cert_impl;
 extern const struct sshkey_impl sshkey_ecdsa_sk_impl;
 extern const struct sshkey_impl sshkey_ecdsa_sk_cert_impl;
 extern const struct sshkey_impl sshkey_ecdsa_sk_webauthn_impl;
 extern const struct sshkey_impl sshkey_ecdsa_sk_webauthn_cert_impl;
+extern const struct sshkey_impl sshkey_ecdsa_p384_sk_impl;
+extern const struct sshkey_impl sshkey_ecdsa_p384_sk_cert_impl;
+extern const struct sshkey_impl sshkey_ecdsa_p384_sk_webauthn_impl;
+extern const struct sshkey_impl sshkey_ecdsa_p384_sk_webauthn_cert_impl;
 extern const struct sshkey_impl sshkey_ecdsa_nistp256_impl;
 extern const struct sshkey_impl sshkey_ecdsa_nistp256_cert_impl;
 extern const struct sshkey_impl sshkey_ecdsa_nistp384_impl;
@@ -116,6 +124,8 @@ const struct sshkey_impl * const keyimpls[] = {
 	&sshkey_mldsa44_ed25519_impl,
 	&sshkey_mldsa44_ed25519_cert_impl,
 #ifdef WITH_OPENSSL
+	&sshkey_mldsa87_p384_impl,
+	&sshkey_mldsa87_p384_cert_impl,
 	&sshkey_ecdsa_nistp256_impl,
 	&sshkey_ecdsa_nistp256_cert_impl,
 	&sshkey_ecdsa_nistp384_impl,
@@ -126,6 +136,10 @@ const struct sshkey_impl * const keyimpls[] = {
 	&sshkey_ecdsa_sk_cert_impl,
 	&sshkey_ecdsa_sk_webauthn_impl,
 	&sshkey_ecdsa_sk_webauthn_cert_impl,
+	&sshkey_ecdsa_p384_sk_impl,
+	&sshkey_ecdsa_p384_sk_cert_impl,
+	&sshkey_ecdsa_p384_sk_webauthn_impl,
+	&sshkey_ecdsa_p384_sk_webauthn_cert_impl,
 	&sshkey_rsa_impl,
 	&sshkey_rsa_cert_impl,
 	&sshkey_rsa_sha256_impl,
@@ -248,8 +262,10 @@ key_type_is_ecdsa_variant(int type)
 	switch (type) {
 	case KEY_ECDSA:
 	case KEY_ECDSA_CERT:
-	case KEY_ECDSA_SK:
-	case KEY_ECDSA_SK_CERT:
+	case KEY_ECDSA_P256_SK:
+	case KEY_ECDSA_P256_SK_CERT:
+	case KEY_ECDSA_P384_SK:
+	case KEY_ECDSA_P384_SK_CERT:
 		return 1;
 	}
 	return 0;
@@ -273,7 +289,7 @@ sshkey_ecdsa_nid_from_name(const char *name)
 int
 sshkey_match_keyname_to_sigalgs(const char *keyname, const char *sigalgs)
 {
-	int ktype;
+	int i, ktype;
 
 	if (sigalgs == NULL || *sigalgs == '\0' ||
 	    (ktype = sshkey_type_from_name(keyname)) == KEY_UNSPEC)
@@ -289,17 +305,15 @@ sshkey_match_keyname_to_sigalgs(const char *keyname, const char *sigalgs)
 		    sigalgs, 0) == 1 ||
 		    match_pattern_list("rsa-sha2-512-cert-v01@openssh.com",
 		    sigalgs, 0) == 1;
-	} else if (ktype == KEY_ECDSA_SK) {
-		return match_pattern_list("sk-ecdsa-sha2-nistp256@openssh.com",
-		    sigalgs, 0) == 1 || match_pattern_list(
-		    "webauthn-sk-ecdsa-sha2-nistp256@openssh.com",
-		    sigalgs, 0) == 1;
-	} else if (ktype == KEY_ECDSA_SK_CERT) {
-		return match_pattern_list(
-		    "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
-		    sigalgs, 0) == 1 || match_pattern_list(
-		    "webauthn-sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
-		    sigalgs, 0) == 1;
+	} else if (sshkey_type_plain(ktype) == KEY_ECDSA_P256_SK ||
+	    sshkey_type_plain(ktype) == KEY_ECDSA_P384_SK) {
+		/* Match both the native and WebAuthn names for this key type. */
+		for (i = 0; keyimpls[i] != NULL; i++) {
+			if (keyimpls[i]->type == ktype &&
+			    match_pattern_list(keyimpls[i]->name, sigalgs, 0) == 1)
+				return 1;
+		}
+		return 0;
 	} else
 		return match_pattern_list(keyname, sigalgs, 0) == 1;
 }
@@ -405,7 +419,8 @@ sshkey_is_sk(const struct sshkey *k)
 	if (k == NULL)
 		return 0;
 	switch (sshkey_type_plain(k->type)) {
-	case KEY_ECDSA_SK:
+	case KEY_ECDSA_P256_SK:
+	case KEY_ECDSA_P384_SK:
 	case KEY_ED25519_SK:
 		return 1;
 	default:
@@ -422,12 +437,16 @@ sshkey_type_plain(int type)
 		return KEY_RSA;
 	case KEY_ECDSA_CERT:
 		return KEY_ECDSA;
-	case KEY_ECDSA_SK_CERT:
-		return KEY_ECDSA_SK;
+	case KEY_ECDSA_P256_SK_CERT:
+		return KEY_ECDSA_P256_SK;
+	case KEY_ECDSA_P384_SK_CERT:
+		return KEY_ECDSA_P384_SK;
 	case KEY_ED25519_CERT:
 		return KEY_ED25519;
 	case KEY_MLDSA44_ED25519_CERT:
 		return KEY_MLDSA44_ED25519;
+	case KEY_MLDSA87_P384_CERT:
+		return KEY_MLDSA87_P384;
 	case KEY_ED25519_SK_CERT:
 		return KEY_ED25519_SK;
 	default:
@@ -444,12 +463,16 @@ sshkey_type_certified(int type)
 		return KEY_RSA_CERT;
 	case KEY_ECDSA:
 		return KEY_ECDSA_CERT;
-	case KEY_ECDSA_SK:
-		return KEY_ECDSA_SK_CERT;
+	case KEY_ECDSA_P256_SK:
+		return KEY_ECDSA_P256_SK_CERT;
+	case KEY_ECDSA_P384_SK:
+		return KEY_ECDSA_P384_SK_CERT;
 	case KEY_ED25519:
 		return KEY_ED25519_CERT;
 	case KEY_MLDSA44_ED25519:
 		return KEY_MLDSA44_ED25519_CERT;
+	case KEY_MLDSA87_P384:
+		return KEY_MLDSA87_P384_CERT;
 	case KEY_ED25519_SK:
 		return KEY_ED25519_SK_CERT;
 	default:
@@ -1421,9 +1444,16 @@ int
 sshkey_check_rsa_length(const struct sshkey *k, int min_size)
 {
 #ifdef WITH_OPENSSL
-	int nbits;
+	int r, nbits;
 
-	if (k == NULL || k->pkey == NULL ||
+	if (k == NULL)
+		return 0;
+	/* A certificate is no stronger than the CA key that signed it */
+	if (sshkey_is_cert(k) && k->cert != NULL &&
+	    (r = sshkey_check_rsa_length(k->cert->signature_key,
+	    min_size)) != 0)
+		return r;
+	if (k->pkey == NULL ||
 	    (k->type != KEY_RSA && k->type != KEY_RSA_CERT))
 		return 0;
 	nbits = EVP_PKEY_bits(k->pkey);
@@ -1817,11 +1847,13 @@ sshkey_unshield_private(struct sshkey *k)
 }
 
 static int
-cert_parse(struct sshbuf *b, struct sshkey *key, struct sshbuf *certbuf)
+cert_parse(struct sshbuf *b, struct sshkey *key, struct sshbuf *certbuf,
+    const char *ca_sigalg_allowlist)
 {
 	struct sshbuf *principals = NULL, *crit = NULL;
 	struct sshbuf *exts = NULL, *ca = NULL;
 	u_char *sig = NULL;
+	char *sigtype = NULL;
 	size_t signed_len = 0, slen = 0, kidlen = 0;
 	int ret = SSH_ERR_INTERNAL_ERROR;
 
@@ -1850,6 +1882,28 @@ cert_parse(struct sshbuf *b, struct sshkey *key, struct sshbuf *certbuf)
 
 	if ((ret = sshbuf_get_string(b, &sig, &slen)) != 0) {
 		ret = SSH_ERR_INVALID_FORMAT;
+		goto out;
+	}
+
+	/* Is this a signature we're prepared to accept? */
+	if ((ret = sshkey_get_sigtype(sig, slen, &sigtype)) != 0) {
+		ret = SSH_ERR_INVALID_FORMAT;
+		goto out;
+	}
+	if (ca_sigalg_allowlist != NULL &&
+	    match_pattern_list(sigtype, ca_sigalg_allowlist, 0) != 1) {
+		ret = SSH_ERR_SIGN_ALG_UNSUPPORTED;
+		goto out;
+	}
+
+	/* Parse CA key and check whether we might accept it */
+	if (sshkey_from_blob_internal(ca, &key->cert->signature_key, 0,
+	    ca_sigalg_allowlist, NULL) != 0) {
+		ret = SSH_ERR_KEY_CERT_INVALID_SIGN_KEY;
+		goto out;
+	}
+	if (!sshkey_type_is_valid_ca(key->cert->signature_key->type)) {
+		ret = SSH_ERR_KEY_CERT_INVALID_SIGN_KEY;
 		goto out;
 	}
 
@@ -1915,30 +1969,22 @@ cert_parse(struct sshbuf *b, struct sshkey *key, struct sshbuf *certbuf)
 		}
 	}
 
-	/* Parse CA key and check signature */
-	if (sshkey_from_blob_internal(ca, &key->cert->signature_key, 0) != 0) {
-		ret = SSH_ERR_KEY_CERT_INVALID_SIGN_KEY;
-		goto out;
-	}
-	if (!sshkey_type_is_valid_ca(key->cert->signature_key->type)) {
-		ret = SSH_ERR_KEY_CERT_INVALID_SIGN_KEY;
-		goto out;
-	}
+	/* Finally, validate signature */
 	if ((ret = sshkey_verify(key->cert->signature_key, sig, slen,
 	    sshbuf_ptr(key->cert->certblob), signed_len, NULL, 0, NULL)) != 0)
-		goto out;
-	if ((ret = sshkey_get_sigtype(sig, slen,
-	    &key->cert->signature_type)) != 0)
 		goto out;
 
 	/* Success */
 	ret = 0;
+	key->cert->signature_type = sigtype;
+	sigtype = NULL;
  out:
 	sshbuf_free(ca);
 	sshbuf_free(crit);
 	sshbuf_free(exts);
 	sshbuf_free(principals);
 	free(sig);
+	free(sigtype);
 	return ret;
 }
 
@@ -1953,7 +1999,7 @@ sshkey_deserialize_sk(struct sshbuf *b, struct sshkey *key)
 
 static int
 sshkey_from_blob_internal(struct sshbuf *b, struct sshkey **keyp,
-    int allow_cert)
+    int allow_cert, const char *alg_allowlist, const char *ca_sigalg_allowlist)
 {
 	int type, ret = SSH_ERR_INTERNAL_ERROR;
 	char *ktype = NULL;
@@ -1980,6 +2026,13 @@ sshkey_from_blob_internal(struct sshbuf *b, struct sshkey **keyp,
 		ret = SSH_ERR_KEY_CERT_INVALID_SIGN_KEY;
 		goto out;
 	}
+
+	if (alg_allowlist != NULL &&
+	    !sshkey_match_keyname_to_sigalgs(ktype, alg_allowlist)) {
+		ret = SSH_ERR_KEY_ALG_UNSUPPORTED;
+		goto out;
+	}
+
 	if ((impl = sshkey_impl_from_type(type)) == NULL) {
 		ret = SSH_ERR_KEY_TYPE_UNKNOWN;
 		goto out;
@@ -1999,7 +2052,8 @@ sshkey_from_blob_internal(struct sshbuf *b, struct sshkey **keyp,
 		goto out;
 
 	/* Parse certificate potion */
-	if (sshkey_is_cert(key) && (ret = cert_parse(b, key, copy)) != 0)
+	if (sshkey_is_cert(key) &&
+	    (ret = cert_parse(b, key, copy, ca_sigalg_allowlist)) != 0)
 		goto out;
 
 	if (key != NULL && sshbuf_len(b) != 0) {
@@ -2026,7 +2080,7 @@ sshkey_from_blob(const u_char *blob, size_t blen, struct sshkey **keyp)
 
 	if ((b = sshbuf_from(blob, blen)) == NULL)
 		return SSH_ERR_ALLOC_FAIL;
-	r = sshkey_from_blob_internal(b, keyp, 1);
+	r = sshkey_from_blob_internal(b, keyp, 1, NULL, NULL);
 	sshbuf_free(b);
 	return r;
 }
@@ -2034,7 +2088,15 @@ sshkey_from_blob(const u_char *blob, size_t blen, struct sshkey **keyp)
 int
 sshkey_fromb(struct sshbuf *b, struct sshkey **keyp)
 {
-	return sshkey_from_blob_internal(b, keyp, 1);
+	return sshkey_from_blob_internal(b, keyp, 1, NULL, NULL);
+}
+
+int
+sshkey_fromb_allowlist(struct sshbuf *b, struct sshkey **keyp,
+    const char *alg_allowlist, const char *ca_sigalg_allowlist)
+{
+	return sshkey_from_blob_internal(b, keyp, 1,
+	    alg_allowlist, ca_sigalg_allowlist);
 }
 
 int
@@ -2045,7 +2107,7 @@ sshkey_froms(struct sshbuf *buf, struct sshkey **keyp)
 
 	if ((r = sshbuf_froms(buf, &b)) != 0)
 		return r;
-	r = sshkey_from_blob_internal(b, keyp, 1);
+	r = sshkey_from_blob_internal(b, keyp, 1, NULL, NULL);
 	sshbuf_free(b);
 	return r;
 }
@@ -2487,6 +2549,8 @@ sshkey_serialize_private_sk(const struct sshkey *key, struct sshbuf *b)
 {
 	int r;
 
+	if (key->sk_key_handle == NULL)
+		return SSH_ERR_INVALID_ARGUMENT;
 	if ((r = sshbuf_put_cstring(b, key->sk_application)) != 0 ||
 	    (r = sshbuf_put_u8(b, key->sk_flags)) != 0 ||
 	    (r = sshbuf_put_stringb(b, key->sk_key_handle)) != 0 ||
@@ -2797,6 +2861,10 @@ sshkey_private_to_blob2(struct sshkey *prv, struct sshbuf *blob,
 
 	if (rounds <= 0)
 		rounds = DEFAULT_ROUNDS;
+	if (rounds > MAX_KDF_ROUNDS) {
+		r = SSH_ERR_INVALID_ARGUMENT;
+		goto out;
+	}
 	if (passphrase == NULL || !strlen(passphrase)) {
 		ciphername = "none";
 		kdfname = "none";
@@ -3061,6 +3129,10 @@ private2_decrypt(struct sshbuf *decoded, const char *passphrase,
 		if ((r = sshbuf_get_string(kdf, &salt, &slen)) != 0 ||
 		    (r = sshbuf_get_u32(kdf, &rounds)) != 0)
 			goto out;
+		if (rounds > MAX_KDF_ROUNDS) {
+			r = SSH_ERR_INVALID_FORMAT;
+			goto out;
+		}
 		if (bcrypt_pbkdf(passphrase, strlen(passphrase), salt, slen,
 		    key, keylen + ivlen, rounds) < 0) {
 			r = SSH_ERR_INVALID_FORMAT;
@@ -3352,9 +3424,11 @@ sshkey_private_to_fileblob(struct sshkey *key, struct sshbuf *blob,
 #endif /* WITH_OPENSSL */
 	case KEY_ED25519_SK:
 #ifdef WITH_OPENSSL
-	case KEY_ECDSA_SK:
+	case KEY_ECDSA_P256_SK:
+	case KEY_ECDSA_P384_SK:
 #endif /* WITH_OPENSSL */
 	case KEY_MLDSA44_ED25519:
+	case KEY_MLDSA87_P384:
 		return sshkey_private_to_blob2(key, blob, passphrase,
 		    comment, openssh_format_cipher, openssh_format_rounds);
 	default:
@@ -3446,6 +3520,7 @@ sshkey_parse_private_pem_fileblob(struct sshbuf *blob, int type,
 	BIO *bio = NULL;
 	int r;
 	RSA *rsa = NULL;
+	const BIGNUM *rsa_n = NULL, *rsa_e = NULL;
 	EC_KEY *ecdsa = NULL;
 
 	if (keyp != NULL)
@@ -3488,6 +3563,20 @@ sshkey_parse_private_pem_fileblob(struct sshbuf *blob, int type,
 #ifdef DEBUG_PK
 		RSA_print_fp(stderr, rsa, 8);
 #endif
+		/*
+		 * libcrypto doesn't limit the size of the integers it decodes
+		 * from PEM, and RSA_blinding_on() below computes a modular
+		 * exponentiation using n and e. Apply the same upper bound
+		 * that sshbuf_get_bignum2() enforces for the other key formats
+		 * before doing any arithmetic on the key.
+		 */
+		RSA_get0_key(rsa, &rsa_n, &rsa_e, NULL);
+		if (rsa_n == NULL || rsa_e == NULL ||
+		    BN_num_bits(rsa_n) > SSHBUF_MAX_BIGNUM * 8 ||
+		    BN_num_bits(rsa_e) > SSHBUF_MAX_BIGNUM * 8) {
+			r = SSH_ERR_KEY_LENGTH;
+			goto out;
+		}
 		if (RSA_blinding_on(rsa, NULL) != 1 ||
 		    EVP_PKEY_set1_RSA(pk, rsa) != 1) {
 			r = SSH_ERR_LIBCRYPTO_ERROR;

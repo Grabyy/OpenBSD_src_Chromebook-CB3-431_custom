@@ -1,4 +1,4 @@
-/*	$OpenBSD: iked.h,v 1.235 2026/07/16 09:35:40 martijn Exp $	*/
+/*	$OpenBSD: iked.h,v 1.239 2026/11/11 18:57:53 hshoexer Exp $	*/
 
 /*
  * Copyright (c) 2019 Tobias Heider <tobias.heider@stusta.de>
@@ -261,6 +261,7 @@ struct iked_policy {
 #define IKED_POLICY_TRANSPORT		 0x040
 #define IKED_POLICY_ROUTING		 0x080
 #define IKED_POLICY_NATT_FORCE		 0x100
+#define IKED_POLICY_IKEV1		 0x200
 
 	int				 pol_refcnt;
 
@@ -831,14 +832,9 @@ struct privsep_proc {
 	struct passwd		*p_pw;
 	struct privsep		*p_ps;
 	void			(*p_shutdown)(void);
+	const char		*p_exec;	/* foreign executable */
 };
 
-struct privsep_fd {
-	enum privsep_procid		 pf_procid;
-	unsigned int			 pf_instance;
-};
-
-#define PROC_PARENT_SOCK_FILENO 3
 #define PROC_MAX_INSTANCES      32
 
 #if DEBUG
@@ -872,6 +868,7 @@ struct iked_static {
 	in_port_t		 st_nattport;
 	int			 st_stickyaddress; /* addr per DSTID  */
 	int			 st_vendorid;
+	int			 st_ikev1inuse;
 };
 
 struct iked {
@@ -892,6 +889,7 @@ struct iked {
 #define sc_nattport		sc_static.st_nattport
 #define sc_stickyaddress	sc_static.st_stickyaddress
 #define sc_vendorid		sc_static.st_vendorid
+#define sc_ikev1inuse		sc_static.st_ikev1inuse
 
 	struct iked_policies		 sc_policies;
 	struct iked_policy		*sc_defaultcon;
@@ -1019,6 +1017,8 @@ int	 config_getreset(struct iked *, struct imsg *);
 int	 config_doreset(struct iked *, unsigned int);
 int	 config_setpolicy(struct iked *, struct iked_policy *,
 	    enum privsep_procid);
+int	 config_setikev1policy(struct iked *, struct iked_policy *);
+int	 config_setikev1general(struct iked *);
 int	 config_getpolicy(struct iked *, struct imsg *);
 int	 config_setflow(struct iked *, struct iked_policy *,
 	    enum privsep_procid);
@@ -1229,6 +1229,7 @@ int	 ikev2_msg_authverify(struct iked *, struct iked_sa *,
 int	 ikev2_msg_valid_ike_sa(struct iked *, struct ike_header *,
 	    struct iked_message *);
 int	 ikev2_msg_send(struct iked *, struct iked_message *);
+int	 ikev1_send(struct iked *, struct imsg *);
 int	 ikev2_msg_send_encrypt(struct iked *, struct iked_sa *,
 	    struct ibuf **, uint8_t, uint8_t, int);
 struct ibuf
@@ -1319,7 +1320,7 @@ void	 timer_del(struct iked *, struct iked_timer *);
 
 /* proc.c */
 void	 proc_init(struct privsep *, struct privsep_proc *, unsigned int, int,
-	    int, char **, enum privsep_procid);
+	    char *, int, char **, enum privsep_procid);
 void	 proc_kill(struct privsep *);
 void	 proc_connect(struct privsep *, void (*)(struct privsep *));
 void	 proc_dispatch(int, short event, void *);
@@ -1430,7 +1431,7 @@ __dead void fatalx(const char *, ...)
 int	 ocsp_connect(struct iked *, struct imsg *);
 int	 ocsp_receive_fd(struct iked *, struct imsg *);
 int	 ocsp_validate_cert(struct iked *, void *, size_t, struct iked_sahdr,
-    uint8_t, X509 *);
+	    uint8_t, X509 *, struct iked_static_id *);
 
 /* parse.y */
 int	 parse_config(const char *, struct iked *);

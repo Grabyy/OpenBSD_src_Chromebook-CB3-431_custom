@@ -1,4 +1,4 @@
-/*	$OpenBSD: ripd.c,v 1.46 2026/08/03 18:49:10 claudio Exp $ */
+/*	$OpenBSD: ripd.c,v 1.48 2026/09/13 14:13:41 remi Exp $ */
 
 /*
  * Copyright (c) 2006 Michele Marchetto <mydecay@openbeer.it>
@@ -364,9 +364,11 @@ main_dispatch_ripe(int fd, short event, void *bula)
 			carp_demote_set(dmsg.demote_group, dmsg.level);
 			break;
 		case IMSG_CTL_LOG_VERBOSE:
-			/* already checked by ripe */
-			memcpy(&verbose, imsg.data, sizeof(verbose));
-			log_verbose(verbose);
+			if (imsg_get_data(&imsg, &verbose, sizeof(verbose)) ==
+			    -1)
+				log_warn("wrong imsg len");
+			else
+				log_verbose(verbose);
 			break;
 		default:
 			log_debug("main_dispatch_ripe: error handling imsg %d",
@@ -460,6 +462,14 @@ rip_redistribute(struct kroute *kr)
 
 	if (kr->flags & F_RIPD_INSERTED)
 		return (1);
+
+	/* redistribute prefixes from passive interfaces */
+	if (kr->flags & F_CONNECTED) {
+		struct iface *iface = if_find_index(kr->ifindex);
+
+		if (iface != NULL && iface->passive)
+			return (1);
+	}
 
 	/* only allow 0.0.0.0/0 via REDIST_DEFAULT */
 	if (kr->prefix.s_addr == INADDR_ANY && kr->netmask.s_addr == INADDR_ANY)

@@ -2974,8 +2974,6 @@ static void readSecurityNotes(Ctx &ctx) {
       ctx.arg.emachine != EM_AARCH64 && ctx.arg.emachine != EM_RISCV)
     return;
 
-  ctx.arg.andFeatures = -1;
-
   StringRef referenceFileName;
   if (ctx.arg.emachine == EM_AARCH64) {
     auto it = llvm::find_if(ctx.objectFiles, [](const ELFFileBase *f) {
@@ -2997,6 +2995,14 @@ static void readSecurityNotes(Ctx &ctx) {
       return {ctx, DiagLevel::None};
     return {ctx, toDiagLevel(policy)};
   };
+
+  // We start with a mask with all bits set, unless we have no true object
+  // file like in ld -b binary invocations.
+  if (!ctx.objectFiles.empty())
+    ctx.arg.andFeatures = -1;
+  else
+    ctx.arg.andFeatures = 0;
+
   for (ELFFileBase *f : ctx.objectFiles) {
     uint32_t features = f->andFeatures;
 
@@ -3496,6 +3502,12 @@ template <class ELFT> void LinkerDriver::link(opt::InputArgList &args) {
   // sections are non-aligned (maxPageSize set to 1) but text sections are aligned
   // to the target page size.
   ctx.arg.textAlignPageSize = ctx.arg.omagic ? getRealMaxPageSize(ctx, args) : ctx.arg.maxPageSize;
+#ifdef __OpenBSD__
+  // Match BFD -N semantics for SPARCV9: use the maximum contained section
+  // alignment for PT_LOAD segments instead of the 1 MiB page alignment.
+  if (ctx.arg.omagic && ctx.arg.emachine == EM_SPARCV9)
+    ctx.arg.textAlignPageSize = ctx.arg.maxPageSize;
+#endif
 
   ctx.arg.imageBase = getImageBase(ctx, args);
 

@@ -1,4 +1,4 @@
-/*	$OpenBSD: mproc.c,v 1.50 2026/08/03 06:58:55 claudio Exp $	*/
+/*	$OpenBSD: mproc.c,v 1.55 2026/11/22 16:36:50 op Exp $	*/
 
 /*
  * Copyright (c) 2012 Eric Faurot <eric@faurot.net>
@@ -340,16 +340,11 @@ m_flush(struct mproc *p)
 
 static struct imsg * current;
 
-static void
+static void __dead
 m_error(const char *error)
 {
-	char	buf[512];
-
-	(void)snprintf(buf, sizeof buf, "%s: %s: %s",
-	    proc_name(smtpd_process),
-	    imsg_to_str(current->hdr.type),
-	    error);
-	fatalx("%s", buf);
+	fatalx("%s: %s: %s", proc_name(smtpd_process),
+	    imsg_to_str(current->hdr.type), error);
 }
 
 void
@@ -584,14 +579,14 @@ m_get_id(struct msg *m, uint64_t *id)
 }
 
 void
-m_get_sockaddr(struct msg *m, struct sockaddr *sa)
+m_get_sockaddr(struct msg *m, struct sockaddr_storage *ss)
 {
 	size_t len;
 
 	m_get_size(m, &len);
-	if (len > sizeof(struct sockaddr_storage))
+	if (len > sizeof(*ss))
 		m_error("sockaddr size too large");
-	m_get(m, sa, len);
+	m_get(m, ss, len);
 }
 
 void

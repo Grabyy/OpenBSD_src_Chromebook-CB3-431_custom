@@ -1,4 +1,4 @@
-/*	$OpenBSD: httpd.c,v 1.82 2026/07/26 14:46:32 rsadowski Exp $	*/
+/*	$OpenBSD: httpd.c,v 1.93 2026/11/21 07:45:22 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2014 Reyk Floeter <reyk@openbsd.org>
@@ -126,6 +126,7 @@ main(int argc, char *argv[])
 	int			 proc_instance = 0;
 	const char		*errp, *title = NULL;
 	int			 argc0 = argc;
+	char			 execpath[PATH_MAX];
 
 	while ((c = getopt(argc, argv, "dD:nf:I:P:v")) != -1) {
 		switch (c) {
@@ -172,6 +173,9 @@ main(int argc, char *argv[])
 	if (argc > 0)
 		usage();
 
+	if (getexecpath(execpath, sizeof execpath) != 0)
+		fatalx("getexecpath");
+
 	if ((env = calloc(1, sizeof(*env))) == NULL ||
 	    (ps = calloc(1, sizeof(*ps))) == NULL)
 		exit(1);
@@ -214,7 +218,8 @@ main(int argc, char *argv[])
 	}
 
 	/* only the parent returns */
-	proc_init(ps, procs, nitems(procs), debug, argc0, argv, proc_id);
+	proc_init(ps, procs, nitems(procs), debug, execpath, argc0, argv,
+	    proc_id);
 
 	log_procinit("parent");
 
@@ -293,7 +298,8 @@ parent_configure(struct httpd *env)
 			continue;
 		/* start the rekey of the tls ticket keys */
 		if (srv->srv_conf.flags & SRVFLAG_TLS &&
-		    srv->srv_conf.tls_ticket_lifetime)
+		    srv->srv_conf.tls_ticket_lifetime &&
+		    server_bysocket(srv) == srv)
 			parent_tls_ticket_rekey_start(srv);
 		if (config_setserver(env, srv) == -1)
 			fatal("send server");
@@ -405,7 +411,7 @@ parent_dispatch_server(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct privsep		*ps = p->p_ps;
 	struct httpd		*env = ps->ps_env;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	case IMSG_CFG_DONE:
 		parent_configure_done(env);
 		break;
@@ -422,19 +428,12 @@ parent_dispatch_logger(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct privsep		*ps = p->p_ps;
 	struct httpd		*env = ps->ps_env;
 	unsigned int		 v;
-	char			*str = NULL;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	case IMSG_CTL_RESET:
-		IMSG_SIZE_CHECK(imsg, &v);
-		memcpy(&v, imsg->data, sizeof(v));
+		if (imsg_get_data(imsg, &v, sizeof(v)) == -1)
+			fatalx("%s: imsg_get_data", __func__);
 		parent_reload(env, v, NULL);
-		break;
-	case IMSG_CTL_RELOAD:
-		if (IMSG_DATA_SIZE(imsg) > 0)
-			str = get_string(imsg->data, IMSG_DATA_SIZE(imsg));
-		parent_reload(env, CONFIG_RELOAD, str);
-		free(str);
 		break;
 	case IMSG_CTL_SHUTDOWN:
 		parent_shutdown(env);
@@ -1278,4 +1277,69 @@ header_dup(const struct custom_header *src)
 		fatal("out of memory");
 	h->flags = src->flags;
 	return (h);
+}
+
+struct header_rule *
+header_rule_dup(const struct header_rule *src)
+{
+	struct header_rule *r;
+
+	if ((r = calloc(1, sizeof(*r))) == NULL)
+		fatal("out of memory");
+	if ((r->name = strdup(src->name)) == NULL ||
+	    (r->value = strdup(src->value)) == NULL)
+		fatal("out of memory");
+
+	r->action = src->action;
+	r->return_code = src->return_code;
+	if ((r->return_uri = strdup(src->return_uri)) == NULL)
+		fatal("out of memory");
+
+	return (r);
+}
+
+int
+parse_url(const char *url, char **protoptr, char **hostptr, char **pathptr)
+{
+	char	*p, *proto = NULL, *host = NULL, *path = NULL;
+
+	/* return error if it is not a URL */
+	if ((p = strstr(url, ":/")) == NULL ||
+	    (strcspn(url, ":/") != (size_t)(p - url)))
+		return (-1);
+
+	/* get protocol */
+	if ((proto = strdup(url)) == NULL)
+		goto fail;
+	p = proto + (p - url);
+
+	/* get host */
+	p += strspn(p, ":/");
+	if (*p == '\0' || (host = strdup(p)) == NULL)
+		goto fail;
+	*p = '\0';
+
+	/* find and copy path or default to "/" */
+	if ((p = strchr(host, '/')) == NULL)
+		p = "/";
+	if ((path = strdup(p)) == NULL)
+		goto fail;
+
+	/* strip path after host */
+	host[strcspn(host, "/")] = '\0';
+
+	log_debug("%s: %s proto %s, host %s, path %s", __func__,
+	    url, proto, host, path);
+
+	*protoptr = proto;
+	*hostptr = host;
+	*pathptr = path;
+
+	return (0);
+
+ fail:
+	free(proto);
+	free(host);
+	free(path);
+	return (-1);
 }

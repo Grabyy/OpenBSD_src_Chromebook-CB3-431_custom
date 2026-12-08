@@ -1,4 +1,4 @@
-/*	$OpenBSD: tty.c,v 1.185 2026/08/15 16:24:25 deraadt Exp $	*/
+/*	$OpenBSD: tty.c,v 1.189 2026/12/01 20:32:15 millert Exp $	*/
 /*	$NetBSD: tty.c,v 1.68.4.2 1996/06/06 16:04:52 thorpej Exp $	*/
 
 /*-
@@ -166,8 +166,8 @@ u_char const char_type[] = {
 #define	tolower(c)	((c) - 'A' + 'a')
 #define	toupper(c)	((c) - 'a' + 'A')
 
-struct ttylist_head ttylist;	/* TAILQ_HEAD */
-int tty_count;
+struct ttylist_head ttylist = TAILQ_HEAD_INITIALIZER(ttylist);
+int tty_count = 0;
 struct rwlock ttylist_lock = RWLOCK_INITIALIZER("ttylist");
 
 int64_t tk_cancc, tk_nin, tk_nout, tk_rawcc;
@@ -525,6 +525,7 @@ parmrk:				(void)putc(0377 | TTY_QUOTE, &tp->t_rawq);
 				pgsignal(tp->t_pgrp, SIGINFO, 1);
 			if (!ISSET(lflag, NOKERNINFO))
 				ttyinfo(tp);
+			ret = 1;
 			goto endcase;
 		}
 	}
@@ -2330,17 +2331,6 @@ ttysleep_nsec(struct tty *tp, void *chan, int pri, char *wmesg, uint64_t nsecs)
 }
 
 /*
- * Initialise the global tty list.
- */
-void
-tty_init(void)
-{
-
-	TAILQ_INIT(&ttylist);
-	tty_count = 0;
-}
-
-/*
  * Allocate a tty structure and its associated buffers, and attach it to the
  * tty list.
  */
@@ -2405,6 +2395,20 @@ ttyfree(struct tty *tp)
 }
 
 void
+ttydetach(struct tty *tp)
+{
+	int s;
+
+	(*linesw[tp->t_line].l_close)(tp, FNONBLOCK, curproc);
+	s = spltty();
+	CLR(tp->t_state, TS_BUSY | TS_FLUSH);
+	ttyclose(tp);
+	splx(s);
+	timeout_del(&tp->t_rstrt_to);
+	ttyfree(tp);
+}
+
+void
 ttystats_init(struct itty **ttystats, int *ttycp, size_t *ttystatssiz)
 {
 	int ntty = 0, ttyc;
@@ -2417,7 +2421,7 @@ ttystats_init(struct itty **ttystats, int *ttycp, size_t *ttystatssiz)
 	    M_SYSCTL, M_WAITOK|M_ZERO);
 
 	rw_enter_write(&ttylist_lock);
-	for (tp = TAILQ_FIRST(&ttylist), itp = *ttystats; tp && ntty++ < ttyc;
+	for (tp = TAILQ_FIRST(&ttylist), itp = *ttystats; tp && ntty < ttyc;
 	    tp = TAILQ_NEXT(tp, tty_link), itp++) {
 		itp->t_dev = tp->t_dev;
 		itp->t_rawq_c_cc = tp->t_rawq.c_cc;
@@ -2435,6 +2439,7 @@ ttystats_init(struct itty **ttystats, int *ttycp, size_t *ttystatssiz)
 		else
 			itp->t_pgrp_pg_id = 0;
 		itp->t_line = tp->t_line;
+		ntty++;
 	}
 	rw_exit_write(&ttylist_lock);
 	*ttycp = ntty;

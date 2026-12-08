@@ -1,4 +1,4 @@
-/*	$OpenBSD: config.c,v 1.77 2026/07/26 14:46:32 rsadowski Exp $	*/
+/*	$OpenBSD: config.c,v 1.83 2026/11/05 06:04:16 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2011 - 2015 Reyk Floeter <reyk@openbsd.org>
@@ -130,8 +130,8 @@ config_getreset(struct httpd *env, struct imsg *imsg)
 {
 	unsigned int	 mode;
 
-	IMSG_SIZE_CHECK(imsg, &mode);
-	memcpy(&mode, imsg->data, sizeof(mode));
+	if (imsg_get_data(imsg, &mode, sizeof(mode)) == -1)
+		fatalx("%s: imsg_get_data", __func__);
 
 	config_purge(env, mode);
 
@@ -143,11 +143,10 @@ config_getcfg(struct httpd *env, struct imsg *imsg)
 {
 	struct ctl_flags	 cf;
 
-	if (IMSG_DATA_SIZE(imsg) != sizeof(cf))
-		return (0); /* ignore */
+	if (imsg_get_data(imsg, &cf, sizeof(cf)) == -1)
+		fatalx("%s: imsg_get_data", __func__);
 
 	/* Update runtime flags */
-	memcpy(&cf, imsg->data, sizeof(cf));
 	env->sc_opts = cf.cf_opts;
 	env->sc_flags = cf.cf_flags;
 	memcpy(env->sc_tls_sid, cf.cf_tls_sid, sizeof(env->sc_tls_sid));
@@ -198,6 +197,7 @@ clear_config_server_ptrs(struct server_config *cfg)
 	/* clear TAILQ_HEAD */
 	memset(&cfg->fcgiparams, 0, sizeof(cfg->fcgiparams));
 	memset(&cfg->headers, 0, sizeof(cfg->headers));
+	memset(&cfg->header_rules, 0, sizeof(cfg->header_rules));
 
 	/* clear TAILQ_ENTRY */
 	memset(&cfg->entry, 0, sizeof(cfg->entry));
@@ -295,6 +295,11 @@ config_setserver(struct httpd *env, struct server *srv)
 	if (config_setserver_headers(env, srv) == -1)
 		return (-1);
 
+	/* Configure headers rules if necessary. */
+	config_inherit_header_rules(env, srv);
+	if (config_setserver_header_rules(env, srv) == -1)
+		return (-1);
+
 	/* Close server socket early to prevent fd exhaustion in the parent. */
 	if (srv->srv_s != -1) {
 		close(srv->srv_s);
@@ -315,7 +320,7 @@ config_settls(struct httpd *env, struct server *srv, enum tls_config_type type,
 	struct server_config	*srv_conf = &srv->srv_conf;
 	struct tls_config	 tls;
 	struct iovec		 iov[2];
-	size_t			 c;
+	size_t			 c, maxchunk;
 
 	if (data == NULL || len == 0)
 		return (0);
@@ -330,10 +335,13 @@ config_settls(struct httpd *env, struct server *srv, enum tls_config_type type,
 	tls.tls_len = len;
 	tls.tls_chunk_offset = 0;
 
+	/* largest chunk that fits next to the header into one imsg */
+	maxchunk = MAX_IMSGSIZE - IMSG_HEADER_SIZE - sizeof(tls);
+
 	while (len > 0) {
 		tls.tls_chunk_len = len;
-		if (tls.tls_chunk_len > (MAX_IMSG_DATA_SIZE - sizeof(tls)))
-			tls.tls_chunk_len = MAX_IMSG_DATA_SIZE - sizeof(tls);
+		if (tls.tls_chunk_len > maxchunk)
+			tls.tls_chunk_len = maxchunk;
 
 		c = 0;
 		iov[c].iov_base = &tls;
@@ -522,6 +530,124 @@ config_inherit_headers(struct httpd *env, struct server *srv)
 }
 
 int
+config_getserver_header_rules(struct httpd *env, struct imsg *imsg)
+{
+	struct server_config	*srv_conf;
+	struct header_rule	*rule;
+	struct header_rule_imsg	 hmsg;
+	struct ibuf		 ibuf;
+
+	if (imsg_get_ibuf(imsg, &ibuf) == -1 ||
+	    ibuf_get(&ibuf, &hmsg, sizeof(hmsg)) == -1) {
+		log_debug("%s: invalid message", __func__);
+		return (-1);
+	}
+
+	if ((srv_conf = serverconfig_byid(hmsg.id)) == NULL) {
+		log_debug("%s: invalid config id", __func__);
+		return (-1);
+	}
+
+	if ((rule = calloc(1, sizeof(*rule))) == NULL)
+		fatal("header rule out of memory");
+
+	rule->name = ibuf_get_string(&ibuf, hmsg.namelen);
+	rule->value = ibuf_get_string(&ibuf, hmsg.vallen);
+	rule->return_uri = ibuf_get_string(&ibuf, hmsg.urilen);
+
+	if (rule->name == NULL || rule->value == NULL ||
+	    rule->return_uri == NULL) {
+		free(rule->name);
+		free(rule->value);
+		free(rule->return_uri);
+		free(rule);
+		return (-1);
+	}
+	rule->action = hmsg.action;
+	rule->return_code = hmsg.return_code;
+
+	TAILQ_INSERT_TAIL(&srv_conf->header_rules, rule, entry);
+	return (0);
+}
+
+/*
+ * Inherit header rules from parent server
+ */
+void
+config_inherit_header_rules(struct httpd *env, struct server *srv)
+{
+	struct server			*parent_srv;
+	struct server_config		*srv_conf = &srv->srv_conf;
+	struct header_rule		*rule, *nrule;
+	struct server_header_rules	 inherited;
+
+	if (!(srv_conf->flags & SRVFLAG_LOCATION))
+		return;
+
+	/* Find parent server by parent_id */
+	TAILQ_FOREACH(parent_srv, env->sc_servers, srv_entry) {
+		if (parent_srv->srv_conf.id == srv_conf->parent_id)
+			break;
+	}
+
+	if (parent_srv == NULL)
+		return;
+
+	TAILQ_INIT(&inherited);
+
+	TAILQ_FOREACH(rule, &parent_srv->srv_conf.header_rules, entry) {
+		nrule = header_rule_dup(rule);
+		TAILQ_INSERT_TAIL(&inherited, nrule, entry);
+		DPRINTF("%s: inheriting header rule \"%s\" from parent \"%s\" "
+		    "to location \"%s\"", __func__, rule->name,
+		    parent_srv->srv_conf.name, srv_conf->location);
+	}
+
+	TAILQ_CONCAT(&srv_conf->header_rules, &inherited, entry);
+}
+
+int
+config_setserver_header_rules(struct httpd *env, struct server *srv)
+{
+	struct privsep		*ps = env->sc_ps;
+	struct server_config	*srv_conf = &srv->srv_conf;
+	struct header_rule	*rule;
+	struct header_rule_imsg	 hmsg;
+	struct iovec		 iov[4];
+
+	DPRINTF("%s: sending header rules for \"%s[%u]\" to %s fd %d",
+	    __func__, srv_conf->name, srv_conf->id, ps->ps_title[PROC_SERVER],
+	    srv->srv_s);
+
+	TAILQ_FOREACH(rule, &srv_conf->header_rules, entry) {
+		hmsg.id = srv_conf->id;
+
+		hmsg.namelen = strlen(rule->name);
+		hmsg.vallen = strlen(rule->value);
+		hmsg.return_code = rule->return_code;
+		hmsg.action = rule->action;
+		hmsg.urilen = strlen(rule->return_uri);
+
+		iov[0].iov_base = &hmsg;
+		iov[0].iov_len = sizeof(hmsg);
+		iov[1].iov_base = rule->name;
+		iov[1].iov_len = hmsg.namelen;
+		iov[2].iov_base = rule->value;
+		iov[2].iov_len = hmsg.vallen;
+		iov[3].iov_base = rule->return_uri;
+		iov[3].iov_len = hmsg.urilen;
+
+		if (proc_composev(ps, PROC_SERVER, IMSG_CFG_HEADER_RULES,
+		    iov, 4) != 0) {
+			log_warn("%s: failed to compose IMSG_CFG_HEADER_RULES "
+			    "for `%s'", __func__, srv_conf->name);
+			return (-1);
+		}
+	}
+	return (0);
+}
+
+int
 config_setserver_headers(struct httpd *env, struct server *srv)
 {
 	struct privsep		*ps = env->sc_ps;
@@ -621,7 +747,8 @@ config_getserver_config(struct httpd *env, struct server *srv,
 	if ((srv_conf = calloc(1, sizeof(*srv_conf))) == NULL)
 		return (-1);
 
-	IMSG_SIZE_CHECK(imsg, srv_conf);
+	if (imsg_get_len(imsg) < sizeof(*srv_conf))
+		fatalx("%s: bad length imsg received", __func__);
 	memcpy(srv_conf, p, sizeof(*srv_conf));
 	s = sizeof(*srv_conf);
 
@@ -804,7 +931,8 @@ config_getserver(struct httpd *env, struct imsg *imsg)
 	size_t			 s;
 	int			 fd;
 
-	IMSG_SIZE_CHECK(imsg, &srv_conf);
+	if (imsg_get_len(imsg) < sizeof(srv_conf))
+		fatalx("%s: bad length imsg received", __func__);
 	memcpy(&srv_conf, p, sizeof(srv_conf));
 	s = sizeof(srv_conf);
 
@@ -842,6 +970,7 @@ config_getserver(struct httpd *env, struct imsg *imsg)
 	srv->srv_s = fd;
 
 	TAILQ_INIT(&srv->srv_conf.headers);
+	TAILQ_INIT(&srv->srv_conf.header_rules);
 	TAILQ_INIT(&srv->srv_conf.fcgiparams);
 
 	if (config_getserver_auth(env, &srv->srv_conf) != 0)
@@ -928,22 +1057,27 @@ config_gettls(struct httpd *env, struct server_config *srv_conf,
 int
 config_getserver_tls(struct httpd *env, struct imsg *imsg)
 {
+	struct ibuf		 ibuf;
 	struct server_config	*srv_conf = NULL;
 	struct tls_config	 tls_conf;
-	uint8_t			*p = imsg->data;
+	uint8_t			*data;
 	size_t			 len;
 
-	IMSG_SIZE_CHECK(imsg, &tls_conf);
-	memcpy(&tls_conf, p, sizeof(tls_conf));
+	if (imsg_get_ibuf(imsg, &ibuf) == -1) {
+		log_warn("%s: imsg_get_ibuf", __func__);
+		return (-1);
+	}
 
-	len = tls_conf.tls_chunk_len;
+	if (ibuf_get(&ibuf, &tls_conf, sizeof(tls_conf)) == -1)
+		fatalx("%s: ibuf_get", __func__);
 
-	if ((IMSG_DATA_SIZE(imsg) - sizeof(tls_conf)) < len) {
+	if (ibuf_size(&ibuf) != tls_conf.tls_chunk_len) {
 		log_debug("%s: invalid message length", __func__);
 		goto fail;
 	}
 
-	p += sizeof(tls_conf);
+	data = ibuf_data(&ibuf);
+	len = tls_conf.tls_chunk_len;
 
 	if ((srv_conf = serverconfig_byid(tls_conf.id)) == NULL) {
 		log_debug("%s: server not found", __func__);
@@ -952,32 +1086,32 @@ config_getserver_tls(struct httpd *env, struct imsg *imsg)
 
 	switch (tls_conf.tls_type) {
 	case TLS_CFG_CA:
-		if (config_gettls(env, srv_conf, &tls_conf, "ca", p, len,
+		if (config_gettls(env, srv_conf, &tls_conf, "ca", data, len,
 		    &srv_conf->tls_ca, &srv_conf->tls_ca_len) != 0)
 			goto fail;
 		break;
 
 	case TLS_CFG_CERT:
-		if (config_gettls(env, srv_conf, &tls_conf, "cert", p, len,
+		if (config_gettls(env, srv_conf, &tls_conf, "cert", data, len,
 		    &srv_conf->tls_cert, &srv_conf->tls_cert_len) != 0)
 			goto fail;
 		break;
 
 	case TLS_CFG_CRL:
-		if (config_gettls(env, srv_conf, &tls_conf, "crl", p, len,
+		if (config_gettls(env, srv_conf, &tls_conf, "crl", data, len,
 		    &srv_conf->tls_crl, &srv_conf->tls_crl_len) != 0)
 			goto fail;
 		break;
 
 	case TLS_CFG_KEY:
-		if (config_gettls(env, srv_conf, &tls_conf, "key", p, len,
+		if (config_gettls(env, srv_conf, &tls_conf, "key", data, len,
 		    &srv_conf->tls_key, &srv_conf->tls_key_len) != 0)
 			goto fail;
 		break;
 
 	case TLS_CFG_OCSP_STAPLE:
 		if (config_gettls(env, srv_conf, &tls_conf, "ocsp staple",
-		    p, len, &srv_conf->tls_ocsp_staple,
+		    data, len, &srv_conf->tls_ocsp_staple,
 		    &srv_conf->tls_ocsp_staple_len) != 0)
 			goto fail;
 		break;
@@ -1029,10 +1163,9 @@ config_getmedia(struct httpd *env, struct imsg *imsg)
 	struct privsep		*ps = env->sc_ps;
 #endif
 	struct media_type	 media;
-	uint8_t			*p = imsg->data;
 
-	IMSG_SIZE_CHECK(imsg, &media);
-	memcpy(&media, p, sizeof(media));
+	if (imsg_get_data(imsg, &media, sizeof(media)) == -1)
+		fatalx("%s: imsg_get_data", __func__);
 
 	if (media_add(env->sc_mediatypes, &media) == NULL) {
 		log_debug("%s: failed to add media \"%s\"",
@@ -1085,10 +1218,9 @@ config_getauth(struct httpd *env, struct imsg *imsg)
 	struct privsep		*ps = env->sc_ps;
 #endif
 	struct auth		 auth;
-	uint8_t			*p = imsg->data;
 
-	IMSG_SIZE_CHECK(imsg, &auth);
-	memcpy(&auth, p, sizeof(auth));
+	if (imsg_get_data(imsg, &auth, sizeof(auth)) == -1)
+		fatalx("%s: imsg_get_data", __func__);
 
 	if (auth_add(env->sc_auth, &auth) == NULL) {
 		log_debug("%s: failed to add auth \"%s[%u]\"",

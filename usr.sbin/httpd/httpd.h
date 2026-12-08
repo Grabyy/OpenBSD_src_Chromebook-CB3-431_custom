@@ -1,4 +1,4 @@
-/*	$OpenBSD: httpd.h,v 1.182 2026/07/26 14:46:32 rsadowski Exp $	*/
+/*	$OpenBSD: httpd.h,v 1.203 2026/12/06 18:45:45 armani Exp $	*/
 
 /*
  * Copyright (c) 2006 - 2015 Reyk Floeter <reyk@openbsd.org>
@@ -164,12 +164,7 @@ struct imsgev {
 	short			 events;
 };
 
-#define IMSG_SIZE_CHECK(imsg, p) do {				\
-	if (IMSG_DATA_SIZE(imsg) < sizeof(*p))			\
-		fatalx("bad length imsg received");		\
-} while (0)
 #define IMSG_DATA_SIZE(imsg)	((imsg)->hdr.len - IMSG_HEADER_SIZE)
-#define MAX_IMSG_DATA_SIZE	(MAX_IMSGSIZE - IMSG_HEADER_SIZE)
 
 enum imsg_type {
 	IMSG_NONE,
@@ -179,7 +174,6 @@ enum imsg_type {
 	IMSG_CTL_PROCFD,
 	IMSG_CTL_RESET,
 	IMSG_CTL_SHUTDOWN,
-	IMSG_CTL_RELOAD,
 	IMSG_CTL_NOTIFY,
 	IMSG_CTL_END,
 	IMSG_CTL_START,
@@ -190,6 +184,7 @@ enum imsg_type {
 	IMSG_CFG_AUTH,
 	IMSG_CFG_FCGI,
 	IMSG_CFG_HEADERS,
+	IMSG_CFG_HEADER_RULES,
 	IMSG_CFG_DONE,
 	IMSG_LOG_ACCESS,
 	IMSG_LOG_ERROR,
@@ -263,8 +258,6 @@ struct fcgi_data {
 	int			 toread;
 	int			 padding_len;
 	int			 type;
-	int			 chunked;
-	int			 end;
 	int			 status;
 	int			 headersdone;
 	int			 headerssent;
@@ -286,30 +279,46 @@ struct range_data {
 	off_t			 range_total;
 };
 
+/* One HTTP request and its response */
+struct server_request {
+	struct client		*req_clt;
+	struct server_config	*req_srv_conf;
+	struct str_match	 req_srv_match;
+	struct str_match	 req_loc_match;
+	struct http_descriptor	*req_desc;
+	struct http_descriptor	*req_resp;
+	char			*req_remote_user;
+
+	/* file or FastCGI backend */
+	int			 req_fd;
+	struct bufferevent	*req_srvbev;
+	int			 req_srvbev_throttled;
+	struct evbuffer		*req_srvevb;
+	struct range_data	 req_ranges;
+	uint64_t		 req_boundary;
+	struct fcgi_data	 req_fcgi;
+	int			 req_chunk;
+	int			 req_fcgi_count;
+	const char		*req_fcgi_error;
+
+	/* response writer */
+	int			 req_resp_flags;
+};
+
 struct client {
 	uint32_t		 clt_id;
 	pid_t			 clt_pid;
-	void			*clt_srv;
-	void			*clt_srv_conf;
+	struct server		*clt_srv;
 	uint32_t		 clt_srv_id;
 	struct sockaddr_storage	 clt_srv_ss;
-	struct str_match	 clt_srv_match;
 
 	int			 clt_s;
 	in_port_t		 clt_port;
 	struct sockaddr_storage	 clt_ss;
 	struct bufferevent	*clt_bev;
-	struct evbuffer		*clt_output;
 	struct event		 clt_ev;
-	struct http_descriptor	*clt_descreq;
-	struct http_descriptor	*clt_descresp;
 	int			 clt_sndbufsiz;
-	uint64_t		 clt_boundary;
-
-	int			 clt_fd;
 	struct tls		*clt_tls_ctx;
-	struct bufferevent	*clt_srvbev;
-	int			 clt_srvbev_throttled;
 
 	off_t			 clt_toread;
 	size_t			 clt_headerlen;
@@ -320,24 +329,25 @@ struct client {
 	int			 clt_done;
 	int			 clt_close_after_write;
 	char			*clt_close_msg;
-	int			 clt_chunk;
 	int			 clt_inflight;
-	int			 clt_fcgi_count;
-	struct range_data	 clt_ranges;
-	struct fcgi_data	 clt_fcgi;
-	const char		*clt_fcgi_error;
-	char			*clt_remote_user;
-	struct evbuffer		*clt_srvevb;
 
 	struct evbuffer		*clt_log;
-	struct timeval		 clt_timeout;
 	struct timeval		 clt_tv_start;
 	struct timeval		 clt_tv_last;
-	struct event		 clt_inflightevt;
+	struct server_request	*clt_req;
 
 	SPLAY_ENTRY(client)	 clt_nodes;
 };
 SPLAY_HEAD(client_tree, client);
+
+/* response writer flags */
+#define SERVER_RESP_F_CLOSE		0x01	/* close after the response */
+#define SERVER_RESP_F_HTTP10		0x02	/* HTTP/1.0 status line */
+#define SERVER_RESP_F_NO_FRAMING	0x04	/* framing set by the caller */
+/* response writer state */
+#define SERVER_RESP_S_STARTED		0x10	/* status line and headers sent */
+#define SERVER_RESP_S_NO_BODY		0x20	/* the body is dropped */
+#define SERVER_RESP_S_CHUNKED		0x40	/* chunked encoding */
 
 #define SRVFLAG_INDEX			0x0000000000000001ULL
 #define SRVFLAG_NO_INDEX		0x0000000000000002ULL
@@ -413,6 +423,12 @@ enum log_format {
 	LOG_FORMAT_FORWARDED
 };
 
+enum header_action {
+	HEADER_ACTION_DROP,
+	HEADER_ACTION_RETURN,
+	HEADER_ACTION_RDR
+};
+
 #define HEADER_REMOVE		0x01
 #define HEADER_ADD		0x02
 #define HEADER_SET		0x04
@@ -423,6 +439,15 @@ struct header_imsg {
 	uint32_t	flags;
 	uint16_t	namelen;
 	uint16_t	vallen;
+};
+
+struct header_rule_imsg {
+	uint32_t		id;		/* server conf id */
+	uint32_t		namelen;
+	uint32_t		vallen;
+	uint32_t		action;
+	uint32_t		return_code;
+	uint32_t		urilen;
 };
 
 struct log_file {
@@ -477,6 +502,17 @@ struct custom_header {
 	TAILQ_ENTRY(custom_header)	 entry;
 };
 TAILQ_HEAD(server_headers, custom_header);
+
+struct header_rule {
+	char				*name;
+	char				*value;
+	enum header_action		 action;
+	u_int32_t			 return_code;
+	char				*return_uri;
+
+	TAILQ_ENTRY(header_rule)	 entry;
+};
+TAILQ_HEAD(server_header_rules, header_rule);
 
 struct server_config {
 	uint32_t			 id;
@@ -549,6 +585,7 @@ struct server_config {
 	struct server_fcgiparams	 fcgiparams;
 	int				 fcgistrip;
 	int				 fcgiallowchunked;
+	struct server_header_rules	 header_rules;
 	struct server_headers		 headers;
 	char				 errdocroot[HTTPD_ERRDOCROOT_MAX];
 
@@ -634,13 +671,13 @@ int			 server_privinit(struct server *);
 void			 server_purge(struct server *);
 void			 serverconfig_free(struct server_config *);
 void			 server_headers_free(struct server_headers *);
+void			 server_header_rules_free(struct server_header_rules *);
 void			 serverconfig_reset(struct server_config *);
 int			 server_socket_af(struct sockaddr_storage *, in_port_t);
 in_port_t		 server_socket_getport(struct sockaddr_storage *);
 int			 server_socket_connect(struct sockaddr_storage *,
     in_port_t, struct server_config *);
 void			 server_write(struct bufferevent *, void *);
-void			 server_read(struct bufferevent *, void *);
 void			 server_error(struct bufferevent *, short, void *);
 void			 server_log(struct client *, const char *);
 void			 server_sendlog(struct server_config *, int,
@@ -655,18 +692,14 @@ int			 server_bufferevent_print(struct client *,
     const char *);
 int			 server_bufferevent_write_buffer(struct client *,
     struct evbuffer *);
-int			 server_bufferevent_write_chunk(struct client *,
-    struct evbuffer *, size_t);
 int			 server_bufferevent_add(struct event *, int);
-int			 server_bufferevent_write(struct client *, void *,
-    size_t);
-int			 server_bufferevent_write_close(struct client *,
-    void *, size_t);
 struct server		*server_byaddr(struct sockaddr *, in_port_t);
 struct server_config	*serverconfig_byid(uint32_t);
 int			 server_foreach(int (*)(struct server *,
 	struct server_config *, void *), void *);
-struct server		*server_match(struct server *, int);
+struct server		*server_byname(struct server *);
+struct server		*server_bysocket(struct server *);
+int			 server_current_time(char *, size_t);
 
 SPLAY_PROTOTYPE(client_tree, client, clt_nodes, server_client_cmp);
 
@@ -674,43 +707,58 @@ SPLAY_PROTOTYPE(client_tree, client, clt_nodes, server_client_cmp);
 void			 server_http(void);
 int			 server_httpdesc_init(struct client *);
 void			 server_read_http(struct bufferevent *, void *);
-void			 server_abort_http(struct client *, unsigned int,
-    const char *);
+void			 server_abort_http(struct server_request *,
+    unsigned int, const char *);
+int			 server_http_access(struct server_request *,
+    struct server_config *);
+void			 server_http_wipe_auth(struct http_descriptor *);
 int			 server_custom_headers(struct server_config *,
     struct kvtree *, unsigned int);
-unsigned int		 server_httpmethod_byname(const char *);
+struct header_rule	*server_match_header_rule(struct server_config *,
+    struct http_descriptor *);
+enum httpmethod		 server_httpmethod_byname(const char *);
 const char		*server_httpmethod_byid(unsigned int);
 const char		*server_httperror_byid(unsigned int);
 void			 server_read_httpcontent(struct bufferevent *, void *);
 void			 server_read_httpchunks(struct bufferevent *, void *);
 void			 server_read_httprange(struct bufferevent *, void *);
-int			 server_writeheader_http(struct client *clt,
+int			 server_writeheader_http(struct server_request *req,
     struct kv *, void *);
-int			 server_headers(struct client *, void *,
-    int (*)(struct client *, struct kv *, void *), void *);
-int			 server_writeresponse_http(struct client *);
-int			 server_response_http(struct client *, unsigned int,
-    struct media_type *, off_t, time_t);
+int			 server_headers(struct server_request *, void *,
+    int (*)(struct server_request *, struct kv *, void *), void *);
+int			 server_response_http(struct server_request *,
+    unsigned int, struct media_type *, off_t, time_t);
 void			 server_reset_http(struct client *);
 void			 server_close_http(struct client *);
-int			 server_response(struct httpd *, struct client *);
+int			 server_response(struct httpd *,
+    struct server_request *);
 const char		*server_root_strip(const char *, int);
-struct server_config	*server_getlocation(struct client *, const char *);
+struct server_config	*server_getlocation(struct server_request *,
+    const char *);
 int			 server_locationaccesstest(struct server_config *,
     const char *);
 const char		*server_http_host(struct sockaddr_storage *, char *,
     size_t);
 char			*server_http_parsehost(char *, char *, size_t, int *);
 ssize_t			 server_http_time(time_t, char *, size_t);
-int			 server_log_http(struct client *, unsigned int, size_t);
+int			 server_log_http(struct server_request *, unsigned int,
+    size_t);
+int			 server_resp_start(struct server_request *,
+    unsigned int, struct kvtree *, off_t, int);
+int			 server_resp_body(struct server_request *, const void *,
+    size_t);
+int			 server_resp_body_buffer(struct server_request *,
+    struct evbuffer *);
+int			 server_resp_end(struct server_request *);
+int			 server_resp_writable(struct server_request *);
 
 /* server_file.c */
-int	 server_file(struct httpd *, struct client *);
+int	 server_file(struct httpd *, struct server_request *);
 void	 server_file_error(struct bufferevent *, short, void *);
 
 /* server_fcgi.c */
-int	 server_fcgi(struct httpd *, struct client *);
-int	 fcgi_add_stdin(struct client *, const char *, size_t);
+int	 server_fcgi(struct httpd *, struct server_request *);
+int	 fcgi_add_stdin(struct server_request *, const char *, size_t);
 
 /* httpd.c */
 void			 event_again(struct event *, int, short,
@@ -762,6 +810,8 @@ void			 print_custom_header(const char *,
     const struct custom_header *);
 int			 header_exists(struct server_config *, const char *);
 struct custom_header	*header_dup(const struct custom_header *);
+struct header_rule	*header_rule_dup(const struct header_rule *);
+int			 parse_url(const char *, char **, char **, char **);
 
 extern struct httpd *httpd_env;
 
@@ -770,7 +820,7 @@ enum privsep_procid	 proc_getid(struct privsep_proc *, unsigned int,
     const char *);
 void			 proc_init(struct privsep *, struct privsep_proc *,
     unsigned int, int,
-    int, char **, enum privsep_procid);
+    char *, int, char **, enum privsep_procid);
 void			 proc_kill(struct privsep *);
 void			 proc_connect(struct privsep *);
 void			 proc_dispatch(int, short event, void *);
@@ -810,10 +860,13 @@ int	 config_setserver(struct httpd *, struct server *);
 int	 config_setserver_tls(struct httpd *, struct server *);
 int	 config_setserver_fcgiparams(struct httpd *, struct server *);
 int	 config_setserver_headers(struct httpd *, struct server *);
+int	 config_setserver_header_rules(struct httpd *, struct server *);
 void	 config_inherit_headers(struct httpd *, struct server *);
+void	 config_inherit_header_rules(struct httpd *, struct server *);
 int	 config_getserver(struct httpd *, struct imsg *);
 int	 config_getserver_tls(struct httpd *, struct imsg *);
 int	 config_getserver_fcgiparams(struct httpd *, struct imsg *);
+int	 config_getserver_header_rules(struct httpd *, struct imsg *);
 int	 config_getserver_headers(struct httpd *, struct imsg *);
 int	 config_setmedia(struct httpd *, struct media_type *);
 int	 config_getmedia(struct httpd *, struct imsg *);

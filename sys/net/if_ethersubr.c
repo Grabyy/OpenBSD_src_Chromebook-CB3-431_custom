@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_ethersubr.c,v 1.308 2025/12/19 02:04:13 dlg Exp $	*/
+/*	$OpenBSD: if_ethersubr.c,v 1.310 2026/12/07 20:13:43 jan Exp $	*/
 /*	$NetBSD: if_ethersubr.c,v 1.19 1996/05/07 02:40:30 thorpej Exp $	*/
 
 /*
@@ -1146,6 +1146,11 @@ ether_extract_headers(struct mbuf *m0, struct ether_extracted *ext)
 		ext->ip4 = (struct ip *)(mtod(m, caddr_t) + hoff);
 
 		memcpy(&hdrcpy.hc_data, ext->ip4, 1);
+		if (hdrcpy.hc_ip.v != IPVERSION) {
+			DPRINTF("ip4version %u", hdrcpy.hc_ip.v);
+			ext->ip4 = NULL;
+			return;
+		}
 		hlen = hdrcpy.hc_ip.hl << 2;
 		if (m->m_len - hoff < hlen) {
 			DPRINTF("m_len %d, hoff %d, iphl %zu",
@@ -1187,6 +1192,11 @@ ether_extract_headers(struct mbuf *m0, struct ether_extracted *ext)
 		}
 		ext->ip6 = (struct ip6_hdr *)(mtod(m, caddr_t) + hoff);
 
+		if ((ext->ip6->ip6_vfc & IPV6_VERSION_MASK) != IPV6_VERSION) {
+			DPRINTF("ip6version %u", ext->ip6->ip6_vfc >> 4);
+			ext->ip6 = NULL;
+			return;
+		}
 		hlen = sizeof(*ext->ip6);
 		if (ext->paylen < hlen) {
 			DPRINTF("paylen %u, ip6hlen %zu", ext->paylen, hlen);
@@ -1261,6 +1271,21 @@ ether_extract_headers(struct mbuf *m0, struct ether_extracted *ext)
 	    ext->ip4 ? "ip4," : "", ext->ip6 ? "ip6," : "",
 	    ext->tcp ? "tcp," : "", ext->udp ? "udp," : "",
 	    ext->iplen, ext->iphlen, ext->tcphlen, ext->paylen);
+}
+
+/* Most interfaces require a pseudo checksum w/o length for TSO. */
+void
+ether_tso_cksum(struct ether_extracted *ext, uint32_t len)
+{
+	if (ext->ip4) {
+		ext->tcp->th_sum = in_cksum_phdr(ext->ip4->ip_src.s_addr,
+		    ext->ip4->ip_dst.s_addr, htonl(len + ext->ip4->ip_p));
+#ifdef INET6
+	} else if (ext->ip6) {
+		ext->tcp->th_sum = in6_cksum_phdr(&ext->ip6->ip6_src,
+		    &ext->ip6->ip6_dst, htonl(len), htonl(ext->ip6->ip6_nxt));
+#endif
+	}
 }
 
 struct mbuf *
@@ -1538,7 +1563,7 @@ ether_frm_detach(struct socket *so)
 			sa = &ifr.ifr_addr;
 			sa->sa_family = AF_UNSPEC;
 			memcpy(sa->sa_data, &epg->epg_addr, ETHER_ADDR_LEN);
-		
+
 			(*ifp->if_ioctl)(ifp, SIOCDELMULTI, (caddr_t)&ifr);
 		}
 		if_put(ifp);

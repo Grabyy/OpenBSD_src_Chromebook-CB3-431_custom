@@ -1,4 +1,4 @@
-/*	$OpenBSD: bgpd.h,v 1.547 2026/08/04 08:11:05 job Exp $ */
+/*	$OpenBSD: bgpd.h,v 1.553 2026/12/08 08:37:54 claudio Exp $ */
 
 /*
  * Copyright (c) 2003, 2004 Henning Brauer <henning@openbsd.org>
@@ -471,6 +471,7 @@ enum capa_codes {
 #define	CAPA_GR_RESTART		0x02
 #define	CAPA_GR_FORWARD		0x04
 #define	CAPA_GR_RESTARTING	0x08
+#define	CAPA_GR_FINISHED	0x10
 #define	CAPA_GR_TIMEMASK	0x0fff
 #define	CAPA_GR_R_FLAG		0x8000
 #define	CAPA_GR_N_FLAG		0x4000
@@ -1203,9 +1204,10 @@ struct filter_peers {
 #define	COMMUNITY_NEIGHBOR_AS		2
 #define	COMMUNITY_LOCAL_AS		3
 
-/* wellknown community definitions */
+/* well-known community definitions */
 #define	COMMUNITY_WELLKNOWN		0xffff
 #define	COMMUNITY_GRACEFUL_SHUTDOWN	0x0000  /* RFC 8326 */
+#define	COMMUNITY_DOWNGRADE		0x000A	/* draft-grow-downgrade */
 #define	COMMUNITY_BLACKHOLE		0x029A	/* RFC 7999 */
 #define	COMMUNITY_NO_EXPORT		0xff01
 #define	COMMUNITY_NO_ADVERTISE		0xff02
@@ -1718,6 +1720,7 @@ void		 bitmap_id_put(struct bitmap *, uint32_t);
 void		 bitmap_init(struct bitmap *);
 void		 bitmap_reset(struct bitmap *);
 
+uint32_t	 bitmap_get_size(struct bitmap *);
 void		 bitmap_get_stats(long long *, long long *);
 
 /* rde_sets.c */
@@ -1743,11 +1746,11 @@ int	trie_add(struct trie_head *, struct bgpd_addr *, uint8_t, uint8_t,
 	    uint8_t);
 int	trie_roa_add(struct trie_head *, struct roa *);
 void	trie_free(struct trie_head *);
-int	trie_match(struct trie_head *, struct bgpd_addr *, uint8_t, int);
-int	trie_roa_check(struct trie_head *, struct bgpd_addr *, uint8_t,
+int	trie_match(const struct trie_head *, struct bgpd_addr *, uint8_t, int);
+int	trie_roa_check(const struct trie_head *, struct bgpd_addr *, uint8_t,
 	    uint32_t);
-void	trie_dump(struct trie_head *);
-int	trie_equal(struct trie_head *, struct trie_head *);
+void	trie_dump(const struct trie_head *);
+int	trie_equal(const struct trie_head *, const struct trie_head *);
 
 /* util.c */
 const char	*log_addr(const struct bgpd_addr *);
@@ -1768,11 +1771,15 @@ const char	*log_capability(uint8_t);
 int		 aspath_asprint(char **, struct ibuf *);
 uint32_t	 aspath_extract(const void *, int);
 int		 aspath_verify(struct ibuf *, int, int);
+/* negative values are hard errors, positive values are soft errors */
 #define		 AS_ERR_LEN	-1
 #define		 AS_ERR_TYPE	-2
 #define		 AS_ERR_BAD	-3
-#define		 AS_ERR_SOFT	-4
-#define		 AS_ERR_MAX	-5
+#define		 AS_ERR_ASZERO	1
+#define		 AS_ERR_ASSET	2
+#define		 AS_ERR_CONFED	3
+#define		 AS_ERR_MAX	4
+#define		 AS_IS_HARD_ERROR(x)	((x) < 0)
 struct ibuf	*aspath_inflate(struct ibuf *);
 int		 extract_prefix(const u_char *, int, void *, uint8_t, uint8_t);
 int		 nlri_get_prefix(struct ibuf *, struct bgpd_addr *, uint8_t *);
@@ -1800,6 +1807,7 @@ const char	*get_baudrate(unsigned long long, char *);
 unsigned int	 bin_of_attrs(unsigned int);
 unsigned int	 bin_of_communities(unsigned int);
 unsigned int	 bin_of_adjout_prefixes(unsigned int);
+unsigned int	 bin_of_sets(unsigned int);
 
 /* bgpd_imsg.c */
 int	imsg_send_ctl_peer(struct imsgbuf *, struct peer *,

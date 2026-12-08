@@ -1,4 +1,4 @@
-/*	$OpenBSD: name2id.c,v 1.13 2025/02/12 16:49:56 claudio Exp $ */
+/*	$OpenBSD: name2id.c,v 1.15 2026/12/08 08:41:19 claudio Exp $ */
 
 /*
  * Copyright (c) 2004, 2005 Henning Brauer <henning@openbsd.org>
@@ -26,25 +26,28 @@
 #include <string.h>
 
 #include "bgpd.h"
+#include "log.h"
 
 #define	IDVAL_MAX	50000
 
 struct n2id_label {
-	TAILQ_ENTRY(n2id_label)	 entry;
 	char			*name;
-	uint16_t		 id;
 	int			 ref;
 };
 
-TAILQ_HEAD(n2id_labels, n2id_label);
+struct n2id_labels {
+	struct bitmap		 bitmap;
+	struct n2id_label	*labels;
+	size_t			 labelslen;
+};
 
-uint16_t	 _name2id(struct n2id_labels *, const char *);
-const char	*_id2name(struct n2id_labels *, uint16_t);
-void		 _unref(struct n2id_labels *, uint16_t);
-uint16_t	 _ref(struct n2id_labels *, uint16_t);
+static uint16_t		 _name2id(struct n2id_labels *, const char *);
+static const char	*_id2name(struct n2id_labels *, uint16_t);
+static void		 _unref(struct n2id_labels *, uint16_t);
+static uint16_t		 _ref(struct n2id_labels *, uint16_t);
 
-struct n2id_labels	rt_labels = TAILQ_HEAD_INITIALIZER(rt_labels);
-struct n2id_labels	pftable_labels = TAILQ_HEAD_INITIALIZER(pftable_labels);
+struct n2id_labels	rt_labels;
+struct n2id_labels	pftable_labels;
 
 uint16_t
 rtlabel_name2id(const char *name)
@@ -94,105 +97,128 @@ pftable_ref(uint16_t id)
 	return (_ref(&pftable_labels, id));
 }
 
+static struct n2id_label *
+_namelookup(struct n2id_labels *head, const char *name, uint16_t *id)
+{
+	struct n2id_label	*label;
+	size_t			 i;
+
+	if (!name[0])
+		return (NULL);
+
+	for (i = 0; i < head->labelslen; i++) {
+		label = &head->labels[i];
+		if (label->name != NULL && strcmp(name, label->name) == 0) {
+			*id = i;
+			return (label);
+		}
+	}
+
+	return (NULL);
+}
+
+static struct n2id_label *
+_idlookup(struct n2id_labels *head, uint16_t id)
+{
+	if (id == 0)
+		return (NULL);
+
+	if (id >= head->labelslen)
+		return (NULL);
+
+	return (&head->labels[id]);
+}
+
 /*
  * Try to convert a name into id. If something fails 0 is returned which
  * is the ID of the empty label.
  */
-uint16_t
+static uint16_t
 _name2id(struct n2id_labels *head, const char *name)
 {
-	struct n2id_label	*label, *p = NULL;
-	uint16_t		 new_id = 1;
+	struct n2id_label	*label;
+	uint32_t		 bid;
+	uint16_t		 id;
 
+	if ((label = _namelookup(head, name, &id)) != NULL) {
+		label->ref++;
+		return (id);
+	}
+
+	/* no name, no id */
 	if (!name[0])
 		return (0);
 
-	TAILQ_FOREACH(label, head, entry)
-		if (strcmp(name, label->name) == 0) {
-			label->ref++;
-			return (label->id);
-		}
+	if (bitmap_id_get(&head->bitmap, &bid) == -1)
+		return (0);
 
-	/*
-	 * to avoid fragmentation, we do a linear search from the beginning
-	 * and take the first free slot we find. if there is none or the list
-	 * is empty, append a new entry at the end.
-	 */
+	if (bid > IDVAL_MAX)
+		return (0);
 
-	TAILQ_FOREACH(p, head, entry) {
-		if (p->id != new_id)
-			break;
-		new_id++;
+	id = bid;
+	if (id >= head->labelslen) {
+		struct n2id_label *new;
+		size_t newsize;
+
+		newsize = bitmap_get_size(&head->bitmap);
+		if ((new = reallocarray(head->labels, newsize,
+		    sizeof(*new))) == NULL)
+			fatal(__func__);
+		memset(&new[head->labelslen], 0,
+		    sizeof(*new) * (newsize - head->labelslen));
+		head->labels = new;
+		head->labelslen = newsize;
 	}
 
-	if (new_id > IDVAL_MAX)
-		return (0);
-
-	if ((label = calloc(1, sizeof(struct n2id_label))) == NULL)
-		return (0);
+	label = &head->labels[id];
 	if ((label->name = strdup(name)) == NULL) {
 		free(label);
 		return (0);
 	}
-	label->id = new_id;
 	label->ref++;
 
-	if (p != NULL)	/* insert new entry before p */
-		TAILQ_INSERT_BEFORE(p, label, entry);
-	else		/* either list empty or no free slot in between */
-		TAILQ_INSERT_TAIL(head, label, entry);
-
-	return (label->id);
+	return (id);
 }
 
-const char *
+static const char *
 _id2name(struct n2id_labels *head, uint16_t id)
 {
 	struct n2id_label	*label;
 
-	if (id == 0)
-		return ("");
-
-	TAILQ_FOREACH(label, head, entry)
-		if (label->id == id)
-			return (label->name);
+	if ((label = _idlookup(head, id)) != NULL) 
+		return (label->name);
 
 	return ("");
 }
 
-void
+static void
+_free(struct n2id_labels *head, struct n2id_label *label, uint16_t id)
+{
+	bitmap_id_put(&head->bitmap, id);
+	free(label->name);
+	label->name = NULL;
+}
+
+static void
 _unref(struct n2id_labels *head, uint16_t id)
 {
-	struct n2id_label	*p, *next;
+	struct n2id_label	*label;
 
-	if (id == 0)
-		return;
-
-	TAILQ_FOREACH_SAFE(p, head, entry, next) {
-		if (id == p->id) {
-			if (--p->ref == 0) {
-				TAILQ_REMOVE(head, p, entry);
-				free(p->name);
-				free(p);
-			}
-			break;
-		}
+	if ((label = _idlookup(head, id)) != NULL) {
+		if (--label->ref == 0)
+			_free(head, label, id);
 	}
 }
 
-uint16_t
+static uint16_t
 _ref(struct n2id_labels *head, uint16_t id)
 {
 	struct n2id_label	*label;
 
-	if (id == 0)
-		return (0);
-
-	TAILQ_FOREACH(label, head, entry)
-		if (label->id == id) {
-			++label->ref;
-			return (id);
-		}
+	if ((label = _idlookup(head, id)) != NULL) {
+		++label->ref;
+		return (id);
+	}
 
 	/* id not found, treat like no id  */
 	return (0);

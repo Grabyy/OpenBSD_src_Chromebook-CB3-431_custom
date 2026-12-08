@@ -1,4 +1,4 @@
-/*	$OpenBSD: if_var.h,v 1.149 2026/06/23 18:50:43 bluhm Exp $	*/
+/*	$OpenBSD: if_var.h,v 1.151 2026/11/14 23:50:47 dlg Exp $	*/
 /*	$NetBSD: if.h,v 1.23 1996/05/07 02:40:27 thorpej Exp $	*/
 
 /*
@@ -150,6 +150,7 @@ SMR_LIST_HEAD(carp_iflist, carp_softc);
 
 struct ifnet {				/* and the entries */
 	void	*if_softc;		/* [I] lower-level data for this if */
+	void	*if_drvid;		/* [I] opaque driver identifier */
 	struct	refcnt if_refcnt;
 	TAILQ_ENTRY(ifnet) if_list;	/* [NK] all struct ifnets are chained */
 	TAILQ_ENTRY(ifnet) if_tmplist;	/* [T] temporary list */
@@ -383,7 +384,7 @@ int	if_isconnected(const struct ifnet *, unsigned int);
 
 void	if_clone_attach(struct if_clone *);
 
-int	if_clone_create(const char *, int);
+int	if_clone_create(const char *, unsigned int);
 int	if_clone_destroy(const char *);
 
 struct if_clone *

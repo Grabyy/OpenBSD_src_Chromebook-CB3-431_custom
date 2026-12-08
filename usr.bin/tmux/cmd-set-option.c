@@ -1,4 +1,4 @@
-/* $OpenBSD: cmd-set-option.c,v 1.146 2026/07/10 15:20:06 nicm Exp $ */
+/* $OpenBSD: cmd-set-option.c,v 1.149 2026/12/03 06:25:16 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -38,6 +38,7 @@ static enum cmd_retval		cmd_set_hook_monitor_exec(struct cmdq_item *,
 
 const struct cmd_entry cmd_set_option_entry = {
 	.name = "set-option",
+	.description = "Set a server, session, or pane option.",
 	.alias = "set",
 
 	.args = { "aFgopqst:uUw", 1, 2, cmd_set_option_args_parse },
@@ -51,6 +52,7 @@ const struct cmd_entry cmd_set_option_entry = {
 
 const struct cmd_entry cmd_set_window_option_entry = {
 	.name = "set-window-option",
+	.description = "Set a window option.",
 	.alias = "setw",
 
 	.args = { "aFgoqt:u", 1, 2, cmd_set_option_args_parse },
@@ -64,6 +66,7 @@ const struct cmd_entry cmd_set_window_option_entry = {
 
 const struct cmd_entry cmd_set_hook_entry = {
 	.name = "set-hook",
+	.description = "Set or remove a hook.",
 	.alias = NULL,
 
 	.args = { "agpERTt:uB:w", 0, 2, cmd_set_option_args_parse },
@@ -196,7 +199,7 @@ cmd_set_hook_monitor_exec(struct cmdq_item *item, struct args *args, int window)
 				value = newvalue;
 			}
 			options_set_string(oo, name, 0, "%s", value);
-			options_push_changes(name);
+			options_push_changes(oo, name);
 		}
 	}
 
@@ -282,8 +285,10 @@ cmd_set_option_exec(struct cmd *self, struct cmdq_item *item)
 	scope = options_scope_from_name(args, window, name, target, &oo,
 	    &cause);
 	if (scope == OPTIONS_TABLE_NONE) {
-		if (args_has(args, 'q'))
+		if (args_has(args, 'q')) {
+			free(cause);
 			goto out;
+		}
 		cmdq_error(item, "%s", cause);
 		free(cause);
 		goto fail;
@@ -379,7 +384,7 @@ cmd_set_option_exec(struct cmd *self, struct cmdq_item *item)
 		}
 	}
 
-	options_push_changes(name);
+	options_push_changes(oo, name);
 
 out:
 	free(argument);

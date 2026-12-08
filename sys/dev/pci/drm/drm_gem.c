@@ -331,7 +331,7 @@ int drm_gem_object_init(struct drm_device *dev,
 {
 	drm_gem_private_object_init(dev, obj, size);
 
-	if (size > (512 * 1024 * 1024)) {
+	if (size > (1536 * 1024 * 1024)) {
 		printf("%s size too big %lu\n", __func__, size);
 		return -ENOMEM;
 	}
@@ -1909,6 +1909,16 @@ drm_gem_lru_scan(struct drm_gem_lru *lru,
 			 */
 			WARN_ON(obj->lru == &still_in_lru);
 			WARN_ON(obj->lru == lru);
+		} else if (obj->lru == &still_in_lru) {
+			/*
+			 * If the object wasn't moved and wasn't shrunk either,
+			 * it's still remaining as reclaimable. Note that
+			 * obj->lru is supposed to be checked with the LRU lock
+			 * held for an accurate result, but we don't care about
+			 * accuracy here. Worst thing that could happen is an
+			 * extra scan.
+			 */
+			*remaining += obj->size >> PAGE_SHIFT;
 		}
 
 		dma_resv_unlock(obj->resv);

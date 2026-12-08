@@ -1,4 +1,4 @@
-/* $OpenBSD: cpu.h,v 1.80 2025/12/04 22:21:22 miod Exp $ */
+/* $OpenBSD: cpu.h,v 1.82 2026/12/05 18:22:13 gnezdo Exp $ */
 /* $NetBSD: cpu.h,v 1.45 2000/08/21 02:03:12 thorpej Exp $ */
 
 /*-
@@ -102,7 +102,6 @@ typedef union alpha_t_float {
 #include <sys/clockintr.h>
 #include <sys/device.h>
 #include <sys/sched.h>
-#include <sys/srp.h>
 #include <uvm/uvm_percpu.h>
 
 struct pcb;
@@ -143,7 +142,6 @@ void	machine_check(unsigned long, struct trapframe *, unsigned long,
 u_int64_t hwrpb_checksum(void);
 void	hwrpb_restart_setup(void);
 void	proc_trampoline(void);					/* MAGIC */
-void	regdump(struct trapframe *);
 void	regtoframe(struct reg *, struct trapframe *);
 void	savectx(struct pcb *);
 void	syscall(u_int64_t, struct trapframe *);
@@ -191,7 +189,6 @@ struct cpu_info {
 	u_int32_t ci_randseed;
 
 #if defined(MULTIPROCESSOR)
-	struct srp_hazard ci_srp_hazards[SRP_HAZARD_NUM];
 #define	__HAVE_UVM_PERCPU
 	struct uvm_pmr_cache ci_uvm;
 #endif

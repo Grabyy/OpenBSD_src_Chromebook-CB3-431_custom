@@ -1,4 +1,4 @@
-#	$OpenBSD: Makefile.inc,v 1.107 2026/07/27 12:28:52 markus Exp $
+#	$OpenBSD: Makefile.inc,v 1.110 2026/12/05 12:43:57 naddy Exp $
 
 .include <bsd.own.mk>
 
@@ -34,6 +34,7 @@ WARNINGS=yes
 
 OPENSSL?=	yes
 ZLIB?=		yes
+ASR?=		yes
 
 .if (${OPENSSL:L} == "yes")
 CFLAGS+=	-DWITH_OPENSSL
@@ -41,6 +42,10 @@ CFLAGS+=	-DWITH_OPENSSL
 
 .if (${ZLIB:L} == "yes")
 CFLAGS+=	-DWITH_ZLIB
+.endif
+
+.if (${ASR:L} == "yes")
+CFLAGS+=	-DWITH_ASR
 .endif
 
 CFLAGS+=	-DENABLE_PKCS11
@@ -96,6 +101,9 @@ SRCS_KEY+=	ssh-ed25519.c
 SRCS_KEY+=	ssh-ed25519-sk.c
 SRCS_KEY+=	libcrux-mlkem-mldsa.c
 SRCS_KEY+=	ssh-mldsa-eddsa.c
+.if (${OPENSSL:L} == "yes")
+SRCS_KEY+=	ssh-mldsa-ecdsa.c
+.endif
 SRCS_KEY+=	ssherr-libcrypto.c
 
 .if (${OPENSSL:L} == "yes")

@@ -266,9 +266,11 @@
 ./usr/share/man/man1/perl5401delta.1
 ./usr/share/man/man1/perl5402delta.1
 ./usr/share/man/man1/perl5403delta.1
+./usr/share/man/man1/perl5404delta.1
 ./usr/share/man/man1/perl5420delta.1
 ./usr/share/man/man1/perl5421delta.1
 ./usr/share/man/man1/perl5422delta.1
+./usr/share/man/man1/perl5440delta.1
 ./usr/share/man/man1/perl561delta.1
 ./usr/share/man/man1/perl56delta.1
 ./usr/share/man/man1/perl581delta.1
@@ -1063,6 +1065,7 @@
 ./usr/share/man/man3p/Test2::EventFacet::Trace.3p
 ./usr/share/man/man3p/Test2::Formatter.3p
 ./usr/share/man/man3p/Test2::Formatter::TAP.3p
+./usr/share/man/man3p/Test2::Handle.3p
 ./usr/share/man/man3p/Test2::Hub.3p
 ./usr/share/man/man3p/Test2::Hub::Interceptor.3p
 ./usr/share/man/man3p/Test2::Hub::Interceptor::Terminator.3p
@@ -1158,6 +1161,9 @@
 ./usr/share/man/man3p/Test2::Util::Times.3p
 ./usr/share/man/man3p/Test2::Util::Trace.3p
 ./usr/share/man/man3p/Test2::V0.3p
+./usr/share/man/man3p/Test2::V1.3p
+./usr/share/man/man3p/Test2::V1::Base.3p
+./usr/share/man/man3p/Test2::V1::Handle.3p
 ./usr/share/man/man3p/Test2::Workflow.3p
 ./usr/share/man/man3p/Test2::Workflow::BlockBase.3p
 ./usr/share/man/man3p/Test2::Workflow::Build.3p
@@ -1644,11 +1650,14 @@
 ./usr/share/man/man4/hitemp.4
 ./usr/share/man/man4/hme.4
 ./usr/share/man/man4/hotplug.4
+./usr/share/man/man4/hpec.4
+./usr/share/man/man4/hppa/artist.4
 ./usr/share/man/man4/hppa/asp.4
 ./usr/share/man/man4/hppa/astro.4
 ./usr/share/man/man4/hppa/cpu.4
 ./usr/share/man/man4/hppa/dino.4
 ./usr/share/man/man4/hppa/elroy.4
+./usr/share/man/man4/hppa/fgl.4
 ./usr/share/man/man4/hppa/gecko.4
 ./usr/share/man/man4/hppa/gsc.4
 ./usr/share/man/man4/hppa/gsckbc.4
@@ -1665,6 +1674,7 @@
 ./usr/share/man/man4/hppa/power.4
 ./usr/share/man/man4/hppa/runway.4
 ./usr/share/man/man4/hppa/ssio.4
+./usr/share/man/man4/hppa/summitfb.4
 ./usr/share/man/man4/hppa/uturn.4
 ./usr/share/man/man4/hppa/wax.4
 ./usr/share/man/man4/hsq.4
@@ -1757,6 +1767,7 @@
 ./usr/share/man/man4/isa.4
 ./usr/share/man/man4/isagpio.4
 ./usr/share/man/man4/isapnp.4
+./usr/share/man/man4/islchg.4
 ./usr/share/man/man4/islrtc.4
 ./usr/share/man/man4/ispi.4
 ./usr/share/man/man4/it.4
@@ -1892,6 +1903,7 @@
 ./usr/share/man/man4/mvsw.4
 ./usr/share/man/man4/mvtemp.4
 ./usr/share/man/man4/mvuart.4
+./usr/share/man/man4/mwx.4
 ./usr/share/man/man4/myx.4
 ./usr/share/man/man4/ne.4
 ./usr/share/man/man4/neo.4
@@ -2010,6 +2022,8 @@
 ./usr/share/man/man4/qcdpc.4
 ./usr/share/man/man4/qcdrm.4
 ./usr/share/man/man4/qcdwusb.4
+./usr/share/man/man4/qcgcc.4
+./usr/share/man/man4/qcgeniqup.4
 ./usr/share/man/man4/qcgpio.4
 ./usr/share/man/man4/qciic.4
 ./usr/share/man/man4/qcpdc.4
@@ -2096,8 +2110,8 @@
 ./usr/share/man/man4/rtwn.4
 ./usr/share/man/man4/rum.4
 ./usr/share/man/man4/run.4
-./usr/share/man/man4/safte.4
 ./usr/share/man/man4/sambat.4
+./usr/share/man/man4/sampdic.4
 ./usr/share/man/man4/samsabi.4
 ./usr/share/man/man4/sbus.4
 ./usr/share/man/man4/schsio.4
@@ -2293,6 +2307,7 @@
 ./usr/share/man/man4/umsm.4
 ./usr/share/man/man4/umstc.4
 ./usr/share/man/man4/umt.4
+./usr/share/man/man4/uncm.4
 ./usr/share/man/man4/unix.4
 ./usr/share/man/man4/uoaklux.4
 ./usr/share/man/man4/uoakrh.4
@@ -2421,7 +2436,6 @@
 ./usr/share/man/man5/elf.5
 ./usr/share/man/man5/ethers.5
 ./usr/share/man/man5/exports.5
-./usr/share/man/man5/fbtab.5
 ./usr/share/man/man5/files.conf.5
 ./usr/share/man/man5/forward.5
 ./usr/share/man/man5/fs.5
@@ -2833,6 +2847,8 @@
 ./usr/share/man/man8/rpc.statd.8
 ./usr/share/man/man8/rpcinfo.8
 ./usr/share/man/man8/rpki-client.8
+./usr/share/man/man8/rtrctl.8
+./usr/share/man/man8/rtrd.8
 ./usr/share/man/man8/sa.8
 ./usr/share/man/man8/sasyncd.8
 ./usr/share/man/man8/savecore.8

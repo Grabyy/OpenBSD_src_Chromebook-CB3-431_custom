@@ -1,4 +1,4 @@
-/*	$OpenBSD: util.c,v 1.46 2021/10/24 21:24:17 deraadt Exp $	*/
+/*	$OpenBSD: util.c,v 1.49 2026/12/06 13:31:24 op Exp $	*/
 
 /*
  * patch - a program to apply diffs to original files
@@ -334,6 +334,29 @@ makedirs(const char *filename, bool striplast)
 	free(tmpbuf);
 }
 
+/* ensure filename is reasonable */
+static bool
+isreasonable(const char *path)
+{
+	const char      *p;
+
+	if (*path == '/')
+		return false;
+
+	while ((p = strchr(path, '/')) != NULL) {
+		/* "." is tolerated */
+		if (p - path == 2 && path[0] == '.' && path[1] == '.')
+			return false;
+		path = p+1;
+	}
+
+	/*
+	 * path[0] is NUL when path[-1] is '/' (or path
+	 * was "" from the beginning).  reject also a trailing '..'
+	 */
+	return *path != '\0' && strcmp(path, "..") != 0;
+}
+
 /*
  * Make filenames more reasonable.
  */
@@ -341,7 +364,7 @@ char *
 fetchname(const char *at, bool *exists, int strip_leading)
 {
 	char		*fullname, *name, *t;
-	int		sleading, tab;
+	int		sleading;
 	struct stat	filestat;
 
 	if (at == NULL || *at == '\0')
@@ -355,17 +378,26 @@ fetchname(const char *at, bool *exists, int strip_leading)
 	/* So files can be created by diffing against /dev/null.  */
 	if (strnEQ(at, _PATH_DEVNULL, sizeof(_PATH_DEVNULL) - 1))
 		return NULL;
-	name = fullname = t = savestr(at);
+	name = fullname = savestr(at);
+	if (out_of_mem)
+		return NULL;
 
-	tab = strchr(t, '\t') != NULL;
-	/* Strip off up to `strip_leading' path components and NUL terminate. */
-	for (sleading = strip_leading; *t != '\0' && ((tab && *t != '\t') ||
-	    !isspace((unsigned char)*t)); t++) {
+	if ((t = strchr(fullname, '\t')) != NULL)
+		*t = '\0';
+	else
+		fullname[strcspn(fullname, " \f\v\r\n")] = '\0';
+
+	if (!isreasonable(fullname)) {
+		free(fullname);
+		return NULL;
+	}
+
+	/* Strip off up to `strip_leading' path components. */
+	for (sleading = strip_leading, t = fullname; *t != '\0'; t++) {
 		if (t[0] == '/' && t[1] != '/' && t[1] != '\0')
 			if (--sleading >= 0)
 				name = t + 1;
 	}
-	*t = '\0';
 
 	/*
 	 * If no -p option was given (957 is the default value!), we were
@@ -381,6 +413,8 @@ fetchname(const char *at, bool *exists, int strip_leading)
 	}
 	name = savestr(name);
 	free(fullname);
+	if (out_of_mem)
+		return NULL;
 
 	*exists = stat(name, &filestat) == 0;
 	return name;

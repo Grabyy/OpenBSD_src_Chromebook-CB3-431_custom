@@ -1,4 +1,4 @@
-/*	$OpenBSD: audio.c,v 1.213 2025/11/18 09:30:27 ratchov Exp $	*/
+/*	$OpenBSD: audio.c,v 1.217 2026/12/08 07:29:56 armani Exp $	*/
 /*
  * Copyright (c) 2015 Alexandre Ratchov <alex@caoua.org>
  *
@@ -346,7 +346,7 @@ audio_buf_rgetblk(struct audio_buf *buf, size_t *rsize)
 {
 	size_t count;
 
-	count = buf->ulen - buf->start;
+	count = buf->klen - buf->start;
 	if (count > buf->used)
 		count = buf->used;
 	*rsize = count;
@@ -378,7 +378,7 @@ void
 audio_buf_wcommit(struct audio_buf *buf, size_t count)
 {
 #ifdef AUDIO_DEBUG
-	if (count > (buf->klen - buf->used)) {
+	if (count > (buf->ulen - buf->used)) {
 		panic("audio_buf_wcommit: bad count = %zu, "
 		    "start = %zu, used = %zu", count, buf->start, buf->used);
 	}
@@ -1368,7 +1368,7 @@ audio_activate(struct device *self, int act)
 				audio_fill_sil(sc, sc->play.data, sc->play.klen);
 			}
 			if (sc->mode & AUMODE_RECORD) {
-				sc->rec.start = sc->rec.ulen - sc->rec.used;
+				sc->rec.start = sc->rec.klen - sc->rec.used;
 				audio_fill_sil(sc, sc->rec.data, sc->rec.klen);
 			}
 			if (sc->active)
@@ -1822,6 +1822,9 @@ audio_event(struct audio_softc *sc, int addr)
 int
 audio_mixer_devinfo(struct audio_softc *sc, struct mixer_devinfo *devinfo)
 {
+	if (devinfo->index < 0)
+		return EINVAL;
+
 	if (devinfo->index < sc->mix_nent)
 		return sc->ops->query_devinfo(sc->arg, devinfo);	
 
@@ -1858,6 +1861,9 @@ audio_mixer_devinfo(struct audio_softc *sc, struct mixer_devinfo *devinfo)
 int
 audio_mixer_get(struct audio_softc *sc, struct mixer_ctrl *c)
 {
+	if (c->dev < 0)
+		return EINVAL;
+
 	if (c->dev < sc->mix_nent)
 		return sc->ops->get_port(sc->arg, c);
 
@@ -1878,6 +1884,9 @@ int
 audio_mixer_set(struct audio_softc *sc, struct mixer_ctrl *c, struct proc *p)
 {
 	int error;
+
+	if (c->dev < 0)
+		return EINVAL;
 
 	if (c->dev < sc->mix_nent) {
 		error = sc->ops->set_port(sc->arg, c);

@@ -1,4 +1,4 @@
-/*	$OpenBSD: virtio.c,v 1.147 2026/08/04 19:12:14 claudio Exp $	*/
+/*	$OpenBSD: virtio.c,v 1.157 2026/12/05 02:02:12 dv Exp $	*/
 
 /*
  * Copyright (c) 2015 Mike Larkin <mlarkin@openbsd.org>
@@ -19,6 +19,7 @@
 #include <sys/param.h>	/* PAGE_SIZE */
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/ioctl.h>
 
 #include <dev/pci/pcireg.h>
 #include <dev/pci/pcidevs.h>
@@ -28,11 +29,13 @@
 #include <dev/vmm/vmm.h>
 
 #include <net/if.h>
+#include <net/if_tun.h>
 #include <netinet/in.h>
 #include <netinet/if_ether.h>
 
 #include <errno.h>
 #include <event.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -74,6 +77,8 @@ SLIST_HEAD(virtio_dev_head, virtio_dev) virtio_devs;
 
 #define MAXPHYS	(64 * 1024)	/* max raw I/O transfer size */
 
+#define VIRTIO_NET_F_CSUM	(1<<0)
+#define VIRTIO_NET_F_GUEST_CSUM	(1<<1)
 #define VIRTIO_NET_F_MAC	(1<<5)
 
 #define VMMCI_F_TIMESYNC	(1<<0)
@@ -89,7 +94,14 @@ static int virtio_dev_launch(struct vmd_vm *, struct virtio_dev *);
 static void virtio_dispatch_dev(int, short, void *);
 static int handle_dev_msg(struct viodev_msg *, struct virtio_dev *);
 static int virtio_dev_closefds(struct virtio_dev *);
+static void virtio_pci_add_intr_caps(uint8_t, uint16_t);
 static void virtio_pci_add_cap(uint8_t, uint8_t, uint8_t, uint32_t);
+static int virtio_pci_msix_io(struct virtio_dev *, int, uint16_t, uint32_t *,
+    uint8_t);
+static void virtio_inject_irq(struct virtio_dev *, uint16_t);
+static int virtio_init_net(struct vmd_vm *, int *, uint8_t *, uint8_t);
+static int virtio_init_disk(struct vmd_vm *, int[][VM_MAX_BASE_PER_DISK],
+    uint8_t *, uint8_t);
 static void vmmci_pipe_dispatch(int, short, void *);
 
 static int virtio_io_dispatch(int, uint16_t, uint32_t *, uint8_t *, void *,
@@ -97,7 +109,11 @@ static int virtio_io_dispatch(int, uint16_t, uint32_t *, uint8_t *, void *,
 static int virtio_io_isr(int, uint16_t, uint32_t *, uint8_t *, void *, uint8_t);
 static int virtio_io_notify(int, uint16_t, uint32_t *, uint8_t *, void *,
     uint8_t);
-static int viornd_notifyq(struct virtio_dev *, uint16_t);
+static int viornd_handler(struct virtio_dev *, struct virtio_desc_chain *,
+    uint32_t *);
+
+static int virtio_get_chain(const struct vring_desc *, uint16_t, uint32_t,
+    struct virtio_desc_chain *);
 
 static void vmmci_ack(struct virtio_dev *, unsigned int);
 
@@ -169,24 +185,53 @@ vring_size(uint32_t vq_size)
 	return allocsize1 + allocsize2;
 }
 
+int
+virtio_desc_chain_valid(const struct virtio_vq_info *vq_info,
+    const struct vring_desc *desc, uint16_t head)
+{
+	uint16_t flags, next;
+	size_t ndesc;
+
+	if (vq_info == NULL || desc == NULL || vq_info->qs == 0 ||
+	    head >= vq_info->qs)
+		return (0);
+
+	for (ndesc = 0; ndesc < vq_info->qs; ndesc++) {
+		flags = le16toh(desc[head].flags);
+		if (flags & VRING_DESC_F_INDIRECT)
+			return (0);
+		if ((flags & VRING_DESC_F_NEXT) == 0)
+			return (1);
+		next = le16toh(desc[head].next);
+		if (next >= vq_info->qs)
+			return (0);
+		head = next;
+	}
+
+	/* A chain longer than the table necessarily contains a cycle. */
+	return (0);
+}
+
 /* Update queue select */
 void
 virtio_update_qs(struct virtio_dev *dev)
 {
 	struct virtio_vq_info *vq_info = NULL;
 
-	if (dev->driver_feature & VIRTIO_F_VERSION_1) {
+	if (dev->device_feature & VIRTIO_F_VERSION_1) {
 		/* Invalid queue */
 		if (dev->pci_cfg.queue_select >= dev->num_queues) {
 			dev->pci_cfg.queue_size = 0;
+			dev->pci_cfg.queue_msix_vector = VIRTIO_MSI_NO_VECTOR;
 			dev->pci_cfg.queue_enable = 0;
 			return;
 		}
 		vq_info = &dev->vq[dev->pci_cfg.queue_select];
 		dev->pci_cfg.queue_size = vq_info->qs;
 		dev->pci_cfg.queue_desc = vq_info->q_gpa;
-		dev->pci_cfg.queue_avail = vq_info->q_gpa + vq_info->vq_availoffset;
-		dev->pci_cfg.queue_used = vq_info->q_gpa + vq_info->vq_usedoffset;
+		dev->pci_cfg.queue_msix_vector = vq_info->q_msix_vector;
+		dev->pci_cfg.queue_avail = vq_info->q_avail_gpa;
+		dev->pci_cfg.queue_used = vq_info->q_used_gpa;
 		dev->pci_cfg.queue_enable = vq_info->vq_enabled;
 	} else {
 		/* Invalid queue? */
@@ -205,65 +250,73 @@ void
 virtio_update_qa(struct virtio_dev *dev)
 {
 	struct virtio_vq_info *vq_info = NULL;
-	void *hva = NULL;
-	uint64_t availoff, usedoff, availsz, usedsz;
+	void *hva = NULL, *avail_hva = NULL, *used_hva = NULL;
+	uint64_t descsz, availsz, usedsz;
+	uint16_t qsize;
 
-	if (dev->driver_feature & VIRTIO_F_VERSION_1) {
+	if (dev->device_feature & VIRTIO_F_VERSION_1) {
 		if (dev->pci_cfg.queue_select >= dev->num_queues) {
 			log_warnx("%s: invalid queue index", __func__);
 			return;
 		}
 		vq_info = &dev->vq[dev->pci_cfg.queue_select];
 		vq_info->q_gpa = dev->pci_cfg.queue_desc;
+		vq_info->q_avail_gpa = dev->pci_cfg.queue_avail;
+		vq_info->q_used_gpa = dev->pci_cfg.queue_used;
+		vq_info->q_hva = NULL;
+		vq_info->q_avail_hva = NULL;
+		vq_info->q_used_hva = NULL;
 
-		/*
-		 * Queue size is adjustable by the guest in Virtio 1.x.
-		 * We validate the max size at time of write and not here.
-		 */
-		vq_info->qs = dev->pci_cfg.queue_size;
+		/* Queue size is adjustable by the guest in Virtio 1.x. */
+		qsize = dev->pci_cfg.queue_size;
+
+		if (vq_info->q_gpa == 0 || vq_info->q_avail_gpa == 0 ||
+		    vq_info->q_used_gpa == 0 || qsize == 0 ||
+		    qsize > dev->queue_size || qsize > VIRTIO_QUEUE_SIZE_MAX ||
+		    (qsize & (qsize - 1)) != 0 ||
+		    (vq_info->q_gpa & 15) != 0 ||
+		    (vq_info->q_avail_gpa & 1) != 0 ||
+		    (vq_info->q_used_gpa & 3) != 0) {
+			if (dev->pci_cfg.queue_enable == 1)
+				log_warnx("%s: invalid queue %u layout: "
+				    "desc=0x%llx avail=0x%llx used=0x%llx "
+				    "size=%u", __func__,
+				    dev->pci_cfg.queue_select,
+				    (unsigned long long)vq_info->q_gpa,
+				    (unsigned long long)vq_info->q_avail_gpa,
+				    (unsigned long long)vq_info->q_used_gpa,
+				    qsize);
+			vq_info->vq_enabled = 0;
+			return;
+		}
+		vq_info->qs = qsize;
 		vq_info->mask = vq_info->qs - 1;
 
-		/*
-		 * Require the available (driver) and used (device) area to be
-		 * similar to Virtio 0.9 but support Virtio 1.x alignment.
-		 */
-		if (dev->pci_cfg.queue_avail < dev->pci_cfg.queue_desc ||
-		    dev->pci_cfg.queue_used < dev->pci_cfg.queue_desc) {
-			vq_info->vq_enabled = 0;
-			return;
-		}
-
-		availoff = dev->pci_cfg.queue_avail - dev->pci_cfg.queue_desc;
-		usedoff = dev->pci_cfg.queue_used - dev->pci_cfg.queue_desc;
-		if (availoff > UINT32_MAX || usedoff > UINT32_MAX ||
-		    (usedoff & 3) != 0) {
-			vq_info->vq_enabled = 0;
-			return;
-		}
-
+		descsz = sizeof(struct vring_desc) * vq_info->qs;
 		availsz = sizeof(uint16_t) * (2 + vq_info->qs);
 		usedsz = (sizeof(uint16_t) * 2) +
 		    (sizeof(struct vring_used_elem) * vq_info->qs);
-		hva = hvaddr_mem(dev->pci_cfg.queue_desc + availoff, availsz);
-		if (hva == NULL) {
-			vq_info->vq_enabled = 0;
-			return;
-		}
-		hva = hvaddr_mem(dev->pci_cfg.queue_desc + usedoff, usedsz);
-		if (hva == NULL) {
+		hva = hvaddr_mem(vq_info->q_gpa, descsz);
+		avail_hva = hvaddr_mem(vq_info->q_avail_gpa, availsz);
+		used_hva = hvaddr_mem(vq_info->q_used_gpa, usedsz);
+		if (hva == NULL || avail_hva == NULL || used_hva == NULL) {
+			if (dev->pci_cfg.queue_enable == 1)
+				log_warnx("%s: cannot map queue %u: "
+				    "desc=0x%llx/%p avail=0x%llx/%p "
+				    "used=0x%llx/%p size=%u", __func__,
+				    dev->pci_cfg.queue_select,
+				    (unsigned long long)vq_info->q_gpa, hva,
+				    (unsigned long long)vq_info->q_avail_gpa,
+				    avail_hva,
+				    (unsigned long long)vq_info->q_used_gpa,
+				    used_hva, vq_info->qs);
 			vq_info->vq_enabled = 0;
 			return;
 		}
 
-		if (vq_info->qs > 0 && vq_info->qs % 2 == 0) {
-			vq_info->vq_availoffset = availoff;
-			vq_info->vq_usedoffset = usedoff;
-			vq_info->vq_enabled = (dev->pci_cfg.queue_enable == 1);
-		} else {
-			vq_info->vq_availoffset = 0;
-			vq_info->vq_usedoffset = 0;
-			vq_info->vq_enabled = 0;
-		}
+		vq_info->vq_availoffset = 0;
+		vq_info->vq_usedoffset = 0;
+		vq_info->vq_enabled = (dev->pci_cfg.queue_enable == 1);
 	} else {
 		/* Invalid queue? */
 		if (dev->cfg.queue_select >= dev->num_queues) {
@@ -280,87 +333,82 @@ virtio_update_qa(struct virtio_dev *dev)
 		vq_info->vq_usedoffset = VIRTQUEUE_ALIGN(
 			sizeof(struct vring_desc) * vq_info->qs +
 			sizeof(uint16_t) * (2 + vq_info->qs));
+		vq_info->q_avail_gpa = vq_info->q_gpa +
+		    vq_info->vq_availoffset;
+		vq_info->q_used_gpa = vq_info->q_gpa +
+		    vq_info->vq_usedoffset;
+
+		/* Legacy split rings occupy one contiguous allocation. */
+		if (vq_info->q_gpa != 0) {
+			hva = hvaddr_mem(vq_info->q_gpa,
+			    vring_size(vq_info->qs));
+			if (hva == NULL)
+				fatalx("%s: failed to translate gpa to hva",
+				    __func__);
+			avail_hva = (char *)hva + vq_info->vq_availoffset;
+			used_hva = (char *)hva + vq_info->vq_usedoffset;
+		}
 	}
 
-	/* Update any host va mappings. */
-	if (vq_info->q_gpa > 0) {
-		hva = hvaddr_mem(vq_info->q_gpa, vring_size(vq_info->qs));
-		if (hva == NULL)
-			fatalx("%s: failed to translate gpa to hva", __func__);
-		vq_info->q_hva = hva;
-	} else {
-		vq_info->q_hva = NULL;
+	vq_info->q_hva = hva;
+	vq_info->q_avail_hva = avail_hva;
+	vq_info->q_used_hva = used_hva;
+	if (hva == NULL) {
 		vq_info->last_avail = 0;
 		vq_info->notified_avail = 0;
 	}
 }
 
 static int
-viornd_notifyq(struct virtio_dev *dev, uint16_t idx)
+viornd_handler(struct virtio_dev *dev, struct virtio_desc_chain *chain,
+    uint32_t *len)
 {
-	size_t sz;
-	int dxx, ret = 0;
-	uint16_t aidx, uidx;
-	char *vr, *rnd_data;
-	struct vring_desc *desc = NULL;
-	struct vring_avail *avail = NULL;
-	struct vring_used *used = NULL;
-	struct virtio_vq_info *vq_info = NULL;
+	off_t off;
+	size_t i, sz;
+	uint8_t *buf;
+	struct vring_desc *desc;
 
-	if (dev->device_id != PCI_PRODUCT_VIRTIO_ENTROPY)
-		fatalx("%s: device is not an entropy device", __func__);
+	/* Validate the chain and transfer size. */
+	sz = 0;
+	for (i = 0; i < chain->len; i++) {
+		desc = &chain->desc[i];
+		if (!(desc->flags & VRING_DESC_F_WRITE))
+			return (-1);
 
-	if (idx >= dev->num_queues) {
-		log_warnx("%s: invalid virtqueue index", __func__);
-		return (0);
-	}
-	vq_info = &dev->vq[idx];
-
-	if (!vq_info->vq_enabled) {
-		log_warnx("%s: virtqueue not enabled", __func__);
-		return (0);
+		/* Cap total entropy transfers. */
+		if (desc->len > MAXPHYS - sz)
+			return (-1);
+		sz += desc->len;
 	}
 
-	vr = vq_info->q_hva;
-	if (vr == NULL)
-		fatalx("%s: null vring", __func__);
-
-	desc = (struct vring_desc *)(vr);
-	avail = (struct vring_avail *)(vr + vq_info->vq_availoffset);
-	used = (struct vring_used *)(vr + vq_info->vq_usedoffset);
-
-	aidx = avail->idx & vq_info->mask;
-	uidx = used->idx & vq_info->mask;
-
-	dxx = avail->ring[aidx] & vq_info->mask;
-
-	sz = desc[dxx].len;
-	if (sz > MAXPHYS) {
-		log_warnx("viornd descriptor size too large (%zu)", sz);
-		return (0);
+	if (sz == 0) {
+		/* Devices must supply at least 1 random byte (v1.2, 5.4.6.2) */
+		*len = 0;
+		return (-1);
 	}
 
-	rnd_data = malloc(sz);
-	if (rnd_data == NULL)
-		fatal("memory allocaiton error for viornd data");
-
-	arc4random_buf(rnd_data, sz);
-	if (write_mem(desc[dxx].addr, rnd_data, sz)) {
-		log_warnx("viornd: can't write random data @ 0x%llx",
-		    desc[dxx].addr);
-	} else {
-		/* ret == 1 -> interrupt needed */
-		/* XXX check VIRTIO_F_NO_INTR */
-		ret = 1;
-		viornd.isr = 1;
-		used->ring[uidx].id = dxx;
-		used->ring[uidx].len = sz;
-		__sync_synchronize();
-		used->idx++;
+	buf = malloc(sz);
+	if (buf == NULL) {
+		log_warn("%s: unable to allocate %zu bytes", __func__, sz);
+		return (-1);
 	}
-	free(rnd_data);
+	arc4random_buf(buf, sz);
 
-	return (ret);
+	/* Perform the transfer. */
+	off = 0;
+	for (i = 0; i < chain->len; i++) {
+		desc = &chain->desc[i];
+		if (write_mem(desc->addr, buf + off, desc->len)) {
+			free(buf);
+			*len = off;
+			return (-1);
+		}
+		off += desc->len;
+	}
+	free(buf);
+	*len = sz;
+
+	return (0);
 }
 
 static int
@@ -395,6 +443,53 @@ virtio_io_dispatch(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 	}
 	mutex_unlock(&viornd_mtx);
 	return (ret);
+}
+
+static void
+virtio_inject_irq(struct virtio_dev *dev, uint16_t vq_idx)
+{
+	uint16_t vector = VIRTIO_MSI_NO_VECTOR;
+
+	if (vq_idx == VIODEV_QUEUE_CONFIG)
+		vector = dev->pci_cfg.config_msix_vector;
+	else if (vq_idx < dev->num_queues)
+		vector = dev->vq[vq_idx].q_msix_vector;
+
+	pci_assert_irq(dev->pci_id, vector);
+}
+
+/*
+ * Multi-process virtio devices keep queue state in their device subprocess,
+ * but MSI-X delivery happens in the VM process alongside PCI and LAPIC state.
+ * Mirror only the vector selectors and queue selector needed for delivery.
+ */
+static int
+virtio_pci_msix_io(struct virtio_dev *dev, int dir, uint16_t reg,
+    uint32_t *data, uint8_t sz)
+{
+	uint16_t actual = reg & 0xff;
+	size_t i;
+
+	if ((reg & 0xff00) != VIO1_CFG_BAR_OFFSET)
+		return (0);
+
+	if (dir == VEI_DIR_OUT && actual == VIO1_PCI_QUEUE_SELECT) {
+		dev->pci_cfg.queue_select = *data;
+		return (0);
+	}
+	if (dir == VEI_DIR_OUT && actual == VIO1_PCI_DEVICE_STATUS &&
+	    sz == 1 && *data == 0) {
+		dev->pci_cfg.config_msix_vector = VIRTIO_MSI_NO_VECTOR;
+		for (i = 0; i < dev->num_queues; i++)
+			dev->vq[i].q_msix_vector = VIRTIO_MSI_NO_VECTOR;
+		return (0);
+	}
+
+	if (actual != VIO1_PCI_CONFIG_MSIX_VECTOR &&
+	    actual != VIO1_PCI_QUEUE_MSIX_VECTOR)
+		return (0);
+	*data = virtio_io_cfg(dev, dir, actual, *data, sz);
+	return (1);
 }
 
 /*
@@ -452,7 +547,14 @@ virtio_io_cfg(struct virtio_dev *dev, int dir, uint8_t reg, uint32_t data,
 			    dev->driver_feature);
 			break;
 		case VIO1_PCI_CONFIG_MSIX_VECTOR:
-			/* Ignore until we support MSIX. */
+			if (sz != 2)
+				log_warnx("%s: invalid config MSI-X vector size %u",
+				    __func__, sz);
+			else if (data == VIRTIO_MSI_NO_VECTOR ||
+			    data < dev->num_queues + 1)
+				pci_cfg->config_msix_vector = data;
+			else
+				pci_cfg->config_msix_vector = VIRTIO_MSI_NO_VECTOR;
 			break;
 		case VIO1_PCI_NUM_QUEUES:
 			log_warnx("illegal write to num queues register");
@@ -468,10 +570,9 @@ virtio_io_cfg(struct virtio_dev *dev, int dir, uint8_t reg, uint32_t data,
 				/* Reset device and virtqueues (if any). */
 				dev->driver_feature = 0;
 				dev->isr = 0;
+				pci_cfg->config_msix_vector = VIRTIO_MSI_NO_VECTOR;
 
 				pci_cfg->queue_select = 0;
-				virtio_update_qs(dev);
-
 				if (dev->num_queues > 0) {
 					/*
 					 * Reset virtqueues to initial state and
@@ -481,6 +582,7 @@ virtio_io_cfg(struct virtio_dev *dev, int dir, uint8_t reg, uint32_t data,
 					for (i = 0; i < dev->num_queues; i++)
 						virtio_vq_init(dev, i);
 				}
+				virtio_update_qs(dev);
 			}
 
 			DPRINTF("%s: dev %u status [%s%s%s%s%s%s]", __func__,
@@ -509,16 +611,35 @@ virtio_io_cfg(struct virtio_dev *dev, int dir, uint8_t reg, uint32_t data,
 			virtio_update_qs(dev);
 			break;
 		case VIO1_PCI_QUEUE_SIZE:
-			if (data <= VIRTIO_QUEUE_SIZE_MAX)
-				pci_cfg->queue_size = data;
-			else {
-				log_warnx("%s: clamping queue size", __func__);
-				pci_cfg->queue_size = VIRTIO_QUEUE_SIZE_MAX;
+			if (pci_cfg->queue_select >= dev->num_queues) {
+				log_warnx("%s: invalid queue index", __func__);
+				break;
 			}
+			if (data == 0 || data > dev->queue_size ||
+			    data > VIRTIO_QUEUE_SIZE_MAX ||
+			    (data & (data - 1)) != 0) {
+				log_warnx("%s: invalid queue size %u (maximum %u)",
+				    __func__, data, dev->queue_size);
+				break;
+			}
+			pci_cfg->queue_size = data;
 			virtio_update_qa(dev);
 			break;
 		case VIO1_PCI_QUEUE_MSIX_VECTOR:
-			/* Ignore until we support MSI-X. */
+			if (sz != 2)
+				log_warnx("%s: invalid queue MSI-X vector size %u",
+				    __func__, sz);
+			else if (pci_cfg->queue_select < dev->num_queues) {
+				if (data == VIRTIO_MSI_NO_VECTOR ||
+				    data < dev->num_queues + 1)
+					dev->vq[pci_cfg->queue_select].q_msix_vector =
+					    data;
+				else
+					dev->vq[pci_cfg->queue_select].q_msix_vector =
+					    VIRTIO_MSI_NO_VECTOR;
+				pci_cfg->queue_msix_vector =
+				    dev->vq[pci_cfg->queue_select].q_msix_vector;
+			}
 			break;
 		case VIO1_PCI_QUEUE_ENABLE:
 			pci_cfg->queue_enable = data;
@@ -620,7 +741,7 @@ virtio_io_cfg(struct virtio_dev *dev, int dir, uint8_t reg, uint32_t data,
 			}
 			break;
 		case VIO1_PCI_CONFIG_MSIX_VECTOR:
-			res = VIRTIO_MSI_NO_VECTOR;	/* Unsupported */
+			res = pci_cfg->config_msix_vector;
 			break;
 		case VIO1_PCI_NUM_QUEUES:
 			res = dev->num_queues;
@@ -638,7 +759,7 @@ virtio_io_cfg(struct virtio_dev *dev, int dir, uint8_t reg, uint32_t data,
 			res = pci_cfg->queue_size;
 			break;
 		case VIO1_PCI_QUEUE_MSIX_VECTOR:
-			res = VIRTIO_MSI_NO_VECTOR;	/* Unsupported */
+			res = pci_cfg->queue_msix_vector;
 			break;
 		case VIO1_PCI_QUEUE_ENABLE:
 			res = pci_cfg->queue_enable;
@@ -696,7 +817,7 @@ virtio_io_isr(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 	if (dir == VEI_DIR_IN) {
 		*data = dev->isr;
 		dev->isr = 0;
-		vcpu_deassert_irq(dev->vmm_id, 0, dev->irq);
+		pci_deassert_irq(dev->pci_id);
 	}
 
 	return (0);
@@ -706,7 +827,7 @@ static int
 virtio_io_notify(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
     void *arg, uint8_t sz)
 {
-	int raise_intr = 0;
+	int raise_intr = 0, rv;
 	struct virtio_dev *dev = (struct virtio_dev *)arg;
 	uint16_t vq_idx = (uint16_t)(0x0000ffff & *data);
 
@@ -734,7 +855,15 @@ virtio_io_notify(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 
 	switch (dev->device_id) {
 	case PCI_PRODUCT_VIRTIO_ENTROPY:
-		raise_intr = viornd_notifyq(dev, vq_idx);
+		rv = virtio_notifyq(dev, vq_idx);
+		if (rv == 1)
+			dev->isr |= 1;
+		else if (rv == -1) {
+			dev->status |= DEVICE_NEEDS_RESET;
+			dev->isr |= VIRTIO_CONFIG_ISR_CONFIG_CHANGE;
+			vq_idx = VIODEV_QUEUE_CONFIG;
+		}
+		raise_intr = (rv == 0 ? 0 : 1);
 		break;
 	case PCI_PRODUCT_VIRTIO_VMMCI:
 		/* Does not use a virtqueue. */
@@ -745,7 +874,7 @@ virtio_io_notify(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 	}
 
 	if (raise_intr)
-		*intr = 1;
+		virtio_inject_irq(dev, vq_idx);
 
 	return (0);
 }
@@ -795,7 +924,7 @@ vmmci_ctl(struct virtio_dev *dev, unsigned int cmd)
 
 		/* Trigger interrupt */
 		dev->isr = VIRTIO_CONFIG_ISR_CONFIG_CHANGE;
-		vcpu_assert_irq(dev->vmm_id, 0, dev->irq);
+		virtio_inject_irq(dev, VIODEV_QUEUE_CONFIG);
 
 		/* Add ACK timeout */
 		tv.tv_sec = VMMCI_TIMEOUT_SHORT;
@@ -807,7 +936,7 @@ vmmci_ctl(struct virtio_dev *dev, unsigned int cmd)
 			v->cmd = cmd;
 
 			dev->isr = VIRTIO_CONFIG_ISR_CONFIG_CHANGE;
-			vcpu_assert_irq(dev->vmm_id, 0, dev->irq);
+			virtio_inject_irq(dev, VIODEV_QUEUE_CONFIG);
 		} else {
 			log_debug("%s: RTC sync skipped (guest does not "
 			    "support RTC sync)", __func__);
@@ -851,7 +980,7 @@ vmmci_ack(struct virtio_dev *dev, unsigned int cmd)
 		 */
 		if (v->cmd == 0) {
 			log_debug("%s: vm %u requested shutdown", __func__,
-			    dev->vmm_id);
+			    dev->vm_id);
 			vm_pipe_send(&v->dev_pipe, VMMCI_SET_TIMEOUT_SHORT);
 			return;
 		}
@@ -866,13 +995,13 @@ vmmci_ack(struct virtio_dev *dev, unsigned int cmd)
 		 */
 		if (cmd == v->cmd) {
 			log_debug("%s: vm %u acknowledged shutdown request",
-			    __func__, dev->vmm_id);
+			    __func__, dev->vm_id);
 			vm_pipe_send(&v->dev_pipe, VMMCI_SET_TIMEOUT_LONG);
 		}
 		break;
 	case VMMCI_SYNCRTC:
 		log_debug("%s: vm %u acknowledged RTC sync request",
-		    __func__, dev->vmm_id);
+		    __func__, dev->vm_id);
 		v->cmd = VMMCI_NONE;
 		break;
 	default:
@@ -891,7 +1020,7 @@ vmmci_timeout(int fd, short type, void *arg)
 		fatalx("%s: device is not a vmmci device", __func__);
 	v = &dev->vmmci;
 
-	log_debug("vm %u shutdown", dev->vmm_id);
+	log_debug("vm %u shutdown", dev->vm_id);
 	vm_shutdown(v->cmd == VMMCI_REBOOT ? VMMCI_REBOOT : VMMCI_SHUTDOWN);
 }
 
@@ -980,7 +1109,7 @@ vmmci_io(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 		case VIRTIO_CONFIG_ISR_STATUS:
 			*data = dev->isr;
 			dev->isr = 0;
-			vcpu_deassert_irq(dev->vmm_id, 0, dev->irq);
+			pci_deassert_irq(dev->pci_id);
 			break;
 		}
 	}
@@ -1026,6 +1155,135 @@ vmmci_pipe_dispatch(int fd, short event, void *arg)
 	}
 }
 
+static int
+virtio_init_net(struct vmd_vm *vm, int *child_taps, uint8_t *id, uint8_t i)
+{
+	struct vmop_create_params *vmc = &vm->vm_params;
+	struct virtio_dev *dev;
+	struct tun_capabilities tcap;
+	int bar_id;
+
+	dev = malloc(sizeof(struct virtio_dev));
+	if (dev == NULL) {
+		log_warn("%s: failure allocating vionet", __func__);
+		return (1);
+	}
+	if (pci_add_device(id, PCI_VENDOR_QUMRANET,
+	    PCI_PRODUCT_QUMRANET_VIO1_NET, PCI_CLASS_SYSTEM,
+	    PCI_SUBCLASS_SYSTEM_MISC, PCI_VENDOR_OPENBSD,
+	    PCI_PRODUCT_VIRTIO_NETWORK, 1, 1, NULL)) {
+		log_warnx("can't add PCI virtio net device");
+		free(dev);
+		return (1);
+	}
+	virtio_dev_init(vm, dev, *id, VIONET_QUEUE_SIZE_DEFAULT,
+	    VIRTIO_NET_QUEUES, VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM |
+	    VIRTIO_NET_F_MAC | VIRTIO_F_VERSION_1);
+
+	bar_id = pci_add_bar(*id, PCI_MAPREG_TYPE_IO, virtio_pci_io, dev);
+	if (bar_id == -1 || bar_id > 0xff) {
+		log_warnx("can't add bar for virtio net device");
+		free(dev);
+		return (1);
+	}
+	virtio_pci_add_intr_caps(*id, dev->num_queues);
+	virtio_pci_add_cap(*id, VIRTIO_PCI_CAP_COMMON_CFG, bar_id, 0);
+	virtio_pci_add_cap(*id, VIRTIO_PCI_CAP_DEVICE_CFG, bar_id, 8);
+	virtio_pci_add_cap(*id, VIRTIO_PCI_CAP_ISR_CFG, bar_id, 0);
+	virtio_pci_add_cap(*id, VIRTIO_PCI_CAP_NOTIFY_CFG, bar_id, 0);
+
+	/* Device specific initialization. */
+	dev->dev_type = VMD_DEVTYPE_NET;
+	dev->vm_fd = vm->vm_fd;
+	dev->vionet.data_fd = child_taps[i];
+
+	/*
+	 * IFCAPs are tweaked after feature negotiation with
+	 * the guest later.
+	 */
+	memset(&tcap, 0, sizeof(tcap));
+	if (ioctl(dev->vionet.data_fd, TUNSCAP, &tcap) == -1)
+		fatal("tap(4) TUNSCAP");
+
+	/* MAC address has been assigned by the parent */
+	memcpy(&dev->vionet.mac, &vmc->vmc_macs[i], 6);
+	dev->vionet.lockedmac = vmc->vmc_ifflags[i] & VMIFF_LOCKED ? 1 : 0;
+	dev->vionet.local = vmc->vmc_ifflags[i] & VMIFF_LOCAL ? 1 : 0;
+	if (i == 0 && vmc->vmc_bootdevice & VMBOOTDEV_NET)
+		dev->vionet.pxeboot = 1;
+	memcpy(&dev->vionet.local_prefix, &env->vmd_cfg.cfg_localprefix,
+	    sizeof(dev->vionet.local_prefix));
+	log_debug("%s: vm \"%s\" vio%u lladdr %s%s%s%s",
+	    __func__, vm->vm_params.vmc_name, i,
+	    ether_ntoa((void *)dev->vionet.mac),
+	    dev->vionet.lockedmac ? ", locked" : "",
+	    dev->vionet.local ? ", local" : "",
+	    dev->vionet.pxeboot ? ", pxeboot" : "");
+
+	/* Add the vionet to our device list. */
+	dev->vionet.idx = i;
+	SLIST_INSERT_HEAD(&virtio_devs, dev, dev_next);
+
+	return (0);
+}
+
+static int
+virtio_init_disk(struct vmd_vm *vm, int child_disks[][VM_MAX_BASE_PER_DISK],
+    uint8_t *id, uint8_t i)
+{
+	struct vmop_create_params *vmc = &vm->vm_params;
+	struct virtio_dev *dev;
+	int bar_id;
+	uint8_t j;
+
+	dev = malloc(sizeof(struct virtio_dev));
+	if (dev == NULL) {
+		log_warn("%s: failure allocating vioblk", __func__);
+		return (1);
+	}
+	if (pci_add_device(id, PCI_VENDOR_QUMRANET,
+	    PCI_PRODUCT_QUMRANET_VIO1_BLOCK, PCI_CLASS_MASS_STORAGE,
+	    PCI_SUBCLASS_MASS_STORAGE_SCSI, PCI_VENDOR_OPENBSD,
+	    PCI_PRODUCT_VIRTIO_BLOCK, 1, 1, NULL)) {
+		log_warnx("can't add PCI virtio block device");
+		free(dev);
+		return (1);
+	}
+	virtio_dev_init(vm, dev, *id, VIOBLK_QUEUE_SIZE_DEFAULT,
+	    VIRTIO_BLK_QUEUES, VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_SEG_MAX);
+
+	bar_id = pci_add_bar(*id, PCI_MAPREG_TYPE_IO, virtio_pci_io, dev);
+	if (bar_id == -1 || bar_id > 0xff) {
+		log_warnx("can't add bar for virtio block device");
+		free(dev);
+		return (1);
+	}
+	virtio_pci_add_intr_caps(*id, dev->num_queues);
+	virtio_pci_add_cap(*id, VIRTIO_PCI_CAP_COMMON_CFG, bar_id, 0);
+	virtio_pci_add_cap(*id, VIRTIO_PCI_CAP_DEVICE_CFG, bar_id, 24);
+	virtio_pci_add_cap(*id, VIRTIO_PCI_CAP_ISR_CFG, bar_id, 0);
+	virtio_pci_add_cap(*id, VIRTIO_PCI_CAP_NOTIFY_CFG, bar_id, 0);
+
+	/* Device specific initialization. */
+	dev->dev_type = VMD_DEVTYPE_DISK;
+	dev->vm_fd = vm->vm_fd;
+	dev->vioblk.seg_max = VIOBLK_SEG_MAX_DEFAULT;
+
+	/*
+	 * Initialize disk fds to an invalid fd (-1), then
+	 * set any child disk fds.
+	 */
+	memset(&dev->vioblk.disk_fd, -1, sizeof(dev->vioblk.disk_fd));
+	dev->vioblk.ndisk_fd = vmc->vmc_diskbases[i];
+	for (j = 0; j < dev->vioblk.ndisk_fd; j++)
+		dev->vioblk.disk_fd[j] = child_disks[i][j];
+
+	dev->vioblk.idx = i;
+	SLIST_INSERT_HEAD(&virtio_devs, dev, dev_next);
+
+	return (0);
+}
+
 /*
  * Initialize virtio devices, launching subprocesses if needed.
  *
@@ -1037,7 +1295,7 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 {
 	struct vmop_create_params *vmc = &vm->vm_params;
 	struct virtio_dev *dev;
-	uint8_t id, i, j;
+	uint8_t id, i;
 	int bar_id, ret = 0;
 
 	SLIST_INIT(&virtio_devs);
@@ -1062,6 +1320,7 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 	}
 	virtio_dev_init(vm, &viornd, id, VIORND_QUEUE_SIZE_DEFAULT,
 	    VIRTIO_RND_QUEUES, VIRTIO_F_VERSION_1);
+	viornd.vq[0].handler = viornd_handler;
 
 	bar_id = pci_add_bar(id, PCI_MAPREG_TYPE_IO, virtio_io_dispatch,
 	    &viornd);
@@ -1069,133 +1328,21 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 		log_warnx("can't add bar for virtio rng device");
 		return (1);
 	}
+	virtio_pci_add_intr_caps(id, viornd.num_queues);
 	virtio_pci_add_cap(id, VIRTIO_PCI_CAP_COMMON_CFG, bar_id, 0);
 	virtio_pci_add_cap(id, VIRTIO_PCI_CAP_ISR_CFG, bar_id, 0);
 	virtio_pci_add_cap(id, VIRTIO_PCI_CAP_NOTIFY_CFG, bar_id, 0);
 
 	/* Virtio 1.x Network Devices */
-	if (vmc->vmc_nnics > 0) {
-		for (i = 0; i < vmc->vmc_nnics; i++) {
-			dev = malloc(sizeof(struct virtio_dev));
-			if (dev == NULL) {
-				log_warn("calloc failure allocating vionet");
-				return (1);
-			}
-			if (pci_add_device(&id, PCI_VENDOR_QUMRANET,
-				PCI_PRODUCT_QUMRANET_VIO1_NET, PCI_CLASS_SYSTEM,
-				PCI_SUBCLASS_SYSTEM_MISC, PCI_VENDOR_OPENBSD,
-				PCI_PRODUCT_VIRTIO_NETWORK, 1, 1, NULL)) {
-				log_warnx("can't add PCI virtio net device");
-				free(dev);
-				return (1);
-			}
-			virtio_dev_init(vm, dev, id, VIONET_QUEUE_SIZE_DEFAULT,
-			    VIRTIO_NET_QUEUES,
-			    (VIRTIO_NET_F_MAC | VIRTIO_F_VERSION_1));
-
-			if (pci_add_bar(id, PCI_MAPREG_TYPE_IO, virtio_pci_io,
-			    dev) == -1) {
-				log_warnx("can't add bar for virtio net "
-				    "device");
-				free(dev);
-				return (1);
-			}
-			virtio_pci_add_cap(id, VIRTIO_PCI_CAP_COMMON_CFG,
-			    bar_id, 0);
-			virtio_pci_add_cap(id, VIRTIO_PCI_CAP_DEVICE_CFG,
-			    bar_id, 8);
-			virtio_pci_add_cap(id, VIRTIO_PCI_CAP_ISR_CFG, bar_id,
-			    0);
-			virtio_pci_add_cap(id, VIRTIO_PCI_CAP_NOTIFY_CFG,
-			    bar_id, 0);
-
-			/* Device specific initializiation. */
-			dev->dev_type = VMD_DEVTYPE_NET;
-			dev->vmm_id = vm->vm_vmmid;
-			dev->vionet.data_fd = child_taps[i];
-
-			/* MAC address has been assigned by the parent */
-			memcpy(&dev->vionet.mac, &vmc->vmc_macs[i], 6);
-			dev->vionet.lockedmac =
-			    vmc->vmc_ifflags[i] & VMIFF_LOCKED ? 1 : 0;
-			dev->vionet.local =
-			    vmc->vmc_ifflags[i] & VMIFF_LOCAL ? 1 : 0;
-			if (i == 0 && vmc->vmc_bootdevice & VMBOOTDEV_NET)
-				dev->vionet.pxeboot = 1;
-			memcpy(&dev->vionet.local_prefix,
-			    &env->vmd_cfg.cfg_localprefix,
-			    sizeof(dev->vionet.local_prefix));
-			log_debug("%s: vm \"%s\" vio%u lladdr %s%s%s%s",
-			    __func__, vm->vm_params.vmc_name, i,
-			    ether_ntoa((void *)dev->vionet.mac),
-			    dev->vionet.lockedmac ? ", locked" : "",
-			    dev->vionet.local ? ", local" : "",
-			    dev->vionet.pxeboot ? ", pxeboot" : "");
-
-			/* Add the vionet to our device list. */
-			dev->vionet.idx = i;
-			SLIST_INSERT_HEAD(&virtio_devs, dev, dev_next);
-		}
+	for (i = 0; i < vmc->vmc_nnics; i++) {
+		if (virtio_init_net(vm, child_taps, &id, i) != 0)
+			return (1);
 	}
 
 	/* Virtio 1.x Block Devices */
-	if (vmc->vmc_ndisks > 0) {
-		for (i = 0; i < vmc->vmc_ndisks; i++) {
-			dev = malloc(sizeof(struct virtio_dev));
-			if (dev == NULL) {
-				log_warn("%s: failure allocating vioblk",
-				    __func__);
-				return (1);
-			}
-			if (pci_add_device(&id, PCI_VENDOR_QUMRANET,
-			    PCI_PRODUCT_QUMRANET_VIO1_BLOCK,
-			    PCI_CLASS_MASS_STORAGE,
-			    PCI_SUBCLASS_MASS_STORAGE_SCSI, PCI_VENDOR_OPENBSD,
-			    PCI_PRODUCT_VIRTIO_BLOCK, 1, 1, NULL)) {
-				log_warnx("can't add PCI virtio block "
-				    "device");
-				free(dev);
-				return (1);
-			}
-			virtio_dev_init(vm, dev, id, VIOBLK_QUEUE_SIZE_DEFAULT,
-			    VIRTIO_BLK_QUEUES,
-			    (VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_SEG_MAX));
-
-			bar_id = pci_add_bar(id, PCI_MAPREG_TYPE_IO, virtio_pci_io,
-			    dev);
-			if (bar_id == -1 || bar_id > 0xff) {
-				log_warnx("can't add bar for virtio block "
-				    "device");
-				free(dev);
-				return (1);
-			}
-			virtio_pci_add_cap(id, VIRTIO_PCI_CAP_COMMON_CFG,
-			    bar_id, 0);
-			virtio_pci_add_cap(id, VIRTIO_PCI_CAP_DEVICE_CFG,
-			    bar_id, 24);
-			virtio_pci_add_cap(id, VIRTIO_PCI_CAP_ISR_CFG, bar_id,
-			    0);
-			virtio_pci_add_cap(id, VIRTIO_PCI_CAP_NOTIFY_CFG,
-			    bar_id, 0);
-
-			/* Device specific initialization. */
-			dev->dev_type = VMD_DEVTYPE_DISK;
-			dev->vmm_id = vm->vm_vmmid;
-			dev->vioblk.seg_max = VIOBLK_SEG_MAX_DEFAULT;
-
-			/*
-			 * Initialize disk fds to an invalid fd (-1), then
-			 * set any child disk fds.
-			 */
-			memset(&dev->vioblk.disk_fd, -1,
-			    sizeof(dev->vioblk.disk_fd));
-			dev->vioblk.ndisk_fd = vmc->vmc_diskbases[i];
-			for (j = 0; j < dev->vioblk.ndisk_fd; j++)
-				dev->vioblk.disk_fd[j] = child_disks[i][j];
-
-			dev->vioblk.idx = i;
-			SLIST_INSERT_HEAD(&virtio_devs, dev, dev_next);
-		}
+	for (i = 0; i < vmc->vmc_ndisks; i++) {
+		if (virtio_init_disk(vm, child_disks, &id, i) != 0)
+			return (1);
 	}
 
 	/* Virtio 1.x SCSI CD-ROM */
@@ -1215,12 +1362,13 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 		}
 		virtio_dev_init(vm, dev, id, VIOSCSI_QUEUE_SIZE_DEFAULT,
 		    VIRTIO_SCSI_QUEUES, VIRTIO_F_VERSION_1);
-		if (pci_add_bar(id, PCI_MAPREG_TYPE_IO, virtio_pci_io, dev)
-		    == -1) {
+		bar_id = pci_add_bar(id, PCI_MAPREG_TYPE_IO, virtio_pci_io, dev);
+		if (bar_id == -1 || bar_id > 0xff) {
 			log_warnx("can't add bar for vioscsi device");
 			free(dev);
 			return (1);
 		}
+		virtio_pci_add_intr_caps(id, dev->num_queues);
 		virtio_pci_add_cap(id, VIRTIO_PCI_CAP_COMMON_CFG, bar_id, 0);
 		virtio_pci_add_cap(id, VIRTIO_PCI_CAP_DEVICE_CFG, bar_id, 36);
 		virtio_pci_add_cap(id, VIRTIO_PCI_CAP_ISR_CFG, bar_id, 0);
@@ -1228,7 +1376,7 @@ virtio_init(struct vmd_vm *vm, int child_cdrom,
 
 		/* Device specific initialization. */
 		dev->dev_type = VMD_DEVTYPE_SCSI;
-		dev->vmm_id = vm->vm_vmmid;
+		dev->vm_fd = vm->vm_fd;
 		dev->vioscsi.cdrom_fd = child_cdrom;
 		dev->vioscsi.locked = 0;
 		dev->vioscsi.lba = 0;
@@ -1421,11 +1569,13 @@ virtio_dev_init(struct vmd_vm *vm, struct virtio_dev *dev, uint8_t pci_id,
 	dev->irq = pci_get_dev_irq(pci_id);
 	dev->isr = 0;
 	dev->vm_id = vm->vm_vmid;
-	dev->vmm_id = vm->vm_vmmid;
+	dev->vm_fd = vm->vm_fd;
 
 	dev->device_feature = features;
 
 	dev->pci_cfg.config_generation = 0;
+	dev->pci_cfg.config_msix_vector = VIRTIO_MSI_NO_VECTOR;
+	dev->pci_cfg.queue_msix_vector = VIRTIO_MSI_NO_VECTOR;
 	dev->cfg.device_feature = features;
 
 	dev->num_queues = num_queues;
@@ -1452,6 +1602,11 @@ virtio_vq_init(struct virtio_dev *dev, size_t idx)
 	vq_info = &dev->vq[idx];
 
 	vq_info->q_gpa = 0;
+	vq_info->q_avail_gpa = 0;
+	vq_info->q_used_gpa = 0;
+	vq_info->q_hva = NULL;
+	vq_info->q_avail_hva = NULL;
+	vq_info->q_used_hva = NULL;
 	vq_info->qs = dev->queue_size;
 	vq_info->mask = dev->queue_size - 1;
 
@@ -1471,8 +1626,20 @@ virtio_vq_init(struct virtio_dev *dev, size_t idx)
 
 	vq_info->last_avail = 0;
 	vq_info->notified_avail = 0;
+	vq_info->q_msix_vector = VIRTIO_MSI_NO_VECTOR;
 }
 
+static void
+virtio_pci_add_intr_caps(uint8_t pci_id, uint16_t num_queues)
+{
+	if (pci_add_msi_capability(pci_id) == -1)
+		fatalx("%s: can't add MSI capability for PCI device %u",
+		    __func__, pci_id);
+	/* One vector for configuration changes plus one per virtqueue. */
+	if (pci_add_msix_capability(pci_id, num_queues + 1) == -1)
+		fatalx("%s: can't add MSI-X capability for PCI device %u",
+		    __func__, pci_id);
+}
 
 static void
 virtio_pci_add_cap(uint8_t pci_id, uint8_t cfg_type, uint8_t bar_id,
@@ -1590,6 +1757,8 @@ virtio_dev_launch(struct vmd_vm *vm, struct virtio_dev *dev)
 		bzero(&dev_copy.async_iev, sizeof(dev_copy.async_iev));
 		bzero(&dev_copy.sync_iev, sizeof(dev_copy.sync_iev));
 		bzero(&dev_copy.dev_next, sizeof(dev_copy.dev_next));
+		for (i = 0; i < nitems(dev_copy.vq); i++)
+			dev_copy.vq[i].handler = NULL;
 		sz = atomicio(vwrite, sync_fds[0], &dev_copy, sizeof(dev_copy));
 		if (sz != sizeof(dev_copy)) {
 			log_warnx("%s: failed to send device", __func__);
@@ -1598,7 +1767,8 @@ virtio_dev_launch(struct vmd_vm *vm, struct virtio_dev *dev)
 		}
 
 		/* Close data fds. Only the child device needs them now. */
-		if (virtio_dev_closefds(dev) == -1) {
+		if (dev->dev_type != VMD_DEVTYPE_NET &&
+		    virtio_dev_closefds(dev) == -1) {
 			log_warnx("%s: failed to close device data fds",
 			    __func__);
 			goto err;
@@ -1684,20 +1854,30 @@ virtio_dev_launch(struct vmd_vm *vm, struct virtio_dev *dev)
 			if (virtio_dev_closefds(dev_entry) == -1)
 				fatalx("unable to close other virtio devs");
 		}
+		/*
+		 * Device helpers only need the VM file descriptor passed via
+		 * argv -i for remap_guest_mem(); close inherited control fds.
+		 */
+		if (env->vmd_vmm_fd != -1 && env->vmd_vmm_fd != vm->vm_fd)
+			close_fd(env->vmd_vmm_fd);
+		if (env->vmd_psp_fd != -1 && env->vmd_psp_fd != vm->vm_fd)
+			close_fd(env->vmd_psp_fd);
 
 		memset(num, 0, sizeof(num));
 		snprintf(num, sizeof(num), "%d", sync_fds[1]);
 		memset(vmm_fd, 0, sizeof(vmm_fd));
-		snprintf(vmm_fd, sizeof(vmm_fd), "%d", env->vmd_vmm_fd);
+		snprintf(vmm_fd, sizeof(vmm_fd), "%d", vm->vm_fd);
 		memset(vm_name, 0, sizeof(vm_name));
 		snprintf(vm_name, sizeof(vm_name), "%s",
 		    vm->vm_params.vmc_name);
+		if (vm->vm_fd > 0)
+			fcntl(vm->vm_fd, F_SETFD, 0); /* keep vm fd across exec */
 
 		t[0] = dev->dev_type;
 		t[1] = '\0';
 
 		i = 0;
-		nargv[i++] = env->argv0;
+		nargv[i++] = env->vmd_execpath;
 		nargv[i++] = "-X";
 		nargv[i++] = num;
 		nargv[i++] = "-t";
@@ -1717,7 +1897,7 @@ virtio_dev_launch(struct vmd_vm *vm, struct virtio_dev *dev)
 			fatalx("%s: nargv overflow", __func__);
 
 		/* Control resumes in vmd.c:main(). */
-		execvp(nargv[0], nargv);
+		execv(nargv[0], nargv);
 
 		ret = errno;
 		log_warn("%s: failed to exec device", __func__);
@@ -1820,14 +2000,12 @@ virtio_dispatch_dev(int fd, short event, void *arg)
 static int
 handle_dev_msg(struct viodev_msg *msg, struct virtio_dev *gdev)
 {
-	uint32_t vmm_id = gdev->vmm_id;
-
 	switch (msg->type) {
 	case VIODEV_MSG_KICK:
 		if (msg->state == INTR_STATE_ASSERT)
-			vcpu_assert_irq(vmm_id, msg->vcpu, msg->irq);
+			virtio_inject_irq(gdev, msg->vq_idx);
 		else if (msg->state == INTR_STATE_DEASSERT)
-			vcpu_deassert_irq(vmm_id, msg->vcpu, msg->irq);
+			pci_deassert_irq(gdev->pci_id);
 		break;
 	case VIODEV_MSG_READY:
 		log_debug("%s: device reports ready", __func__);
@@ -1835,6 +2013,18 @@ handle_dev_msg(struct viodev_msg *msg, struct virtio_dev *gdev)
 	case VIODEV_MSG_ERROR:
 		log_warnx("%s: device reported error", __func__);
 		break;
+	case VIODEV_MSG_TUNSCAP:
+	{
+		struct tun_capabilities tcap;
+
+		memset(&tcap, 0, sizeof(tcap));
+		tcap.tun_if_capabilities = msg->data;
+
+		if (ioctl(gdev->vionet.data_fd, TUNSCAP, &tcap) == -1)
+			fatal("%s: tap(4) TUNSCAP", __func__);
+
+		break;
+	}
 	case VIODEV_MSG_INVALID:
 	case VIODEV_MSG_IO_READ:
 	case VIODEV_MSG_IO_WRITE:
@@ -1867,10 +2057,13 @@ virtio_pci_io(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 	int ret = 0;
 
 	mutex_lock(&vcpu_sync_mtx);
+	if (virtio_pci_msix_io(dev, dir, reg, data, sz))
+		goto out;
 
 	memset(&msg, 0, sizeof(msg));
 	msg.reg = reg;
 	msg.io_sz = sz;
+	msg.irq = dev->irq;
 
 	if (dir == 0) {
 		msg.type = VIODEV_MSG_IO_WRITE;
@@ -1931,9 +2124,9 @@ virtio_pci_io(int dir, uint16_t reg, uint32_t *data, uint8_t *intr,
 			 * device performs a register read.
 			 */
 			if (msg.state == INTR_STATE_ASSERT)
-				vcpu_assert_irq(dev->vmm_id, msg.vcpu, msg.irq);
+				virtio_inject_irq(dev, msg.vq_idx);
 			else if (msg.state == INTR_STATE_DEASSERT)
-				vcpu_deassert_irq(dev->vmm_id, msg.vcpu, msg.irq);
+				pci_deassert_irq(dev->pci_id);
 		} else {
 			log_warnx("%s: expected IO_READ, got %d", __func__,
 			    msg.type);
@@ -1949,7 +2142,7 @@ out:
 }
 
 void
-virtio_assert_irq(struct virtio_dev *dev, int vcpu)
+virtio_assert_irq(struct virtio_dev *dev, int vcpu, uint16_t vq_idx)
 {
 	struct viodev_msg msg;
 	int ret;
@@ -1957,6 +2150,7 @@ virtio_assert_irq(struct virtio_dev *dev, int vcpu)
 	memset(&msg, 0, sizeof(msg));
 	msg.irq = dev->irq;
 	msg.vcpu = vcpu;
+	msg.vq_idx = vq_idx;
 	msg.type = VIODEV_MSG_KICK;
 	msg.state = INTR_STATE_ASSERT;
 
@@ -1975,6 +2169,7 @@ virtio_deassert_irq(struct virtio_dev *dev, int vcpu)
 	memset(&msg, 0, sizeof(msg));
 	msg.irq = dev->irq;
 	msg.vcpu = vcpu;
+	msg.vq_idx = VIODEV_QUEUE_CONFIG;
 	msg.type = VIODEV_MSG_KICK;
 	msg.state = INTR_STATE_DEASSERT;
 
@@ -2032,4 +2227,121 @@ vionet_hostmac_read(struct imsg *imsg, struct vionet_dev *dev)
 {
 	if (imsg_get_data(imsg, dev->hostmac, sizeof(dev->hostmac)))
 		fatal("%s", __func__);
+}
+
+int
+virtio_notifyq(struct virtio_dev *dev, uint16_t vq_idx)
+{
+	struct virtio_desc_chain chain;
+	struct virtio_vq_info *vq_info;
+	struct vring_desc *table;
+	struct vring_avail *avail;
+	struct vring_used *used;
+	uint16_t pending;
+	int notify = 0;
+
+	if (vq_idx >= dev->num_queues) {
+		log_debug("invalid virtqueue index %u", vq_idx);
+		return (0);
+	}
+
+	vq_info = &dev->vq[vq_idx];
+	if (!vq_info->vq_enabled) {
+		log_debug("virtqueue not enabled");
+		return (0);
+	}
+
+	/* TODO: is vq_info locked? could this mutate? */
+	if (vq_info->q_hva == NULL || vq_info->q_avail_hva == NULL ||
+	    vq_info->q_used_hva == NULL)
+		fatalx("%s: null vring", __func__);
+
+	table = (struct vring_desc *)(vq_info->q_hva);
+	avail = vq_info->q_avail_hva;
+	used = vq_info->q_used_hva;
+
+	/*
+	 * Only process currently pending entries, even if more arrive
+	 * while processing.
+	 */
+	pending = (uint16_t)(avail->idx - vq_info->last_avail);
+	if (pending > vq_info->qs) {
+		log_debug("invalid available ring index");
+		return (-1);
+	}
+
+	/* XXX fence avail->idx? */
+
+	for (; pending != 0; pending--) {
+		uint16_t idx, used_idx;
+		uint32_t len;
+
+		idx = avail->ring[vq_info->last_avail & vq_info->mask];
+		used_idx = used->idx & vq_info->mask;
+
+		if (virtio_get_chain(table, idx, vq_info->qs, &chain) != 0)
+			return (-1);
+
+		if (vq_info->handler(dev, &chain, &len) != 0) {
+			/* Something went wrong. */
+			return (-1);
+		}
+
+		used->ring[used_idx].id = idx;
+		used->ring[used_idx].len = len;
+		__sync_synchronize();
+		used->idx++;
+		vq_info->last_avail++;
+		notify = 1;
+	}
+
+	if (!notify)
+		return (0);
+
+	/*
+	 * Publish used->idx before checking interrupt suppression. A
+	 * driver that enables interrupts and rechecks used->idx must
+	 * either see the completion or receive an interrupt.
+	 */
+	__sync_synchronize();
+	return (!(avail->flags & VRING_AVAIL_F_NO_INTERRUPT));
+}
+
+static int
+virtio_get_chain(const struct vring_desc *table, uint16_t head,
+    uint32_t qsize, struct virtio_desc_chain *chain)
+{
+	uint16_t idx, n;
+
+	if (table == NULL || chain == NULL || head >= qsize)
+		return (-1);
+	if (qsize > VIRTIO_QUEUE_SIZE_MAX)
+		return (-1);
+
+	for (n = 0, idx = head; n < qsize; n++) {
+		struct vring_desc *desc = &chain->desc[n];
+		memcpy(desc, &table[idx], sizeof(*desc));
+
+		desc->flags = le16toh(desc->flags);
+		desc->next = le16toh(desc->next);
+
+		/* Reject unsupported indirect descriptors. */
+		if (desc->flags & VRING_DESC_F_INDIRECT)
+			return (-1);
+
+		if (!(desc->flags & VRING_DESC_F_NEXT))
+			break;
+
+		/* A "next" descriptor when at queue size indicates a cycle. */
+		if (n + 1 == qsize)
+			return (-1);
+
+		/* "next" must be within bounds of the table. */
+		if (desc->next >= qsize)
+			return (-1);
+		idx = desc->next;
+	}
+
+	chain->len = n + 1;
+	return (0);
 }

@@ -1,4 +1,4 @@
-/*	$OpenBSD: relayd.c,v 1.208 2026/08/12 19:29:34 rsadowski Exp $	*/
+/*	$OpenBSD: relayd.c,v 1.214 2026/11/22 19:06:01 rsadowski Exp $	*/
 
 /*
  * Copyright (c) 2007 - 2016 Reyk Floeter <reyk@openbsd.org>
@@ -48,6 +48,7 @@
 #include <tls.h>
 
 #include "relayd.h"
+#include "patterns.h"
 #include "log.h"
 
 #define MAXIMUM(a, b)	(((a) > (b)) ? (a) : (b))
@@ -124,10 +125,11 @@ main(int argc, char *argv[])
 {
 	int			 c;
 	int			 debug = 0;
-	u_int32_t		 opts = 0;
+	u_int16_t		 opts = 0;
 	struct relayd		*env;
 	struct privsep		*ps;
 	const char		*conffile = CONF_FILE;
+	char			 execpath[PATH_MAX];
 	enum privsep_procid	 proc_id = PROC_PARENT;
 	int			 proc_instance = 0;
 	const char		*errp, *title = NULL;
@@ -152,7 +154,6 @@ main(int argc, char *argv[])
 			break;
 		case 'v':
 			cli_verbose = 1;
-			opts |= RELAYD_OPT_VERBOSE;
 			break;
 		case 'P':
 			title = optarg;
@@ -193,15 +194,17 @@ main(int argc, char *argv[])
 	/* initialize the TLS session id to a random key for all relay procs */
 	arc4random_buf(env->sc_conf.tls_sid, sizeof(env->sc_conf.tls_sid));
 
+	env->sc_conf.loglevel = LOGLVL_DEFAULT;
+
 	if (parse_config(env->sc_conffile, env) == -1)
 		exit(1);
 
-	if (debug)
-		env->sc_conf.opts |= RELAYD_OPT_LOGUPDATE;
-
 	/* CLI always wins over log level form config. */
 	if (cli_verbose)
-		env->sc_conf.opts |= RELAYD_OPT_VERBOSE;
+		env->sc_conf.loglevel = LOGLVL_DEBUG;
+
+	if (debug)
+		env->sc_conf.opts |= RELAYD_OPT_LOG_STATE_CHANGE;
 
 	if (geteuid())
 		errx(1, "need root privileges");
@@ -210,7 +213,7 @@ main(int argc, char *argv[])
 		errx(1, "unknown user %s", RELAYD_USER);
 
 	log_init(debug, LOG_DAEMON);
-	log_setverbose(env->sc_conf.opts & RELAYD_OPT_VERBOSE ? 2 : 0);
+	log_setlevel(env->sc_conf.loglevel);
 
 	if (env->sc_conf.opts & RELAYD_OPT_NOACTION)
 		ps->ps_noaction = 1;
@@ -221,8 +224,12 @@ main(int argc, char *argv[])
 	if (title != NULL)
 		ps->ps_title[proc_id] = title;
 
+	if (getexecpath(execpath, sizeof execpath) != 0)
+		errx(1, "getexecpath");
+
 	/* only the parent returns */
-	proc_init(ps, procs, nitems(procs), debug, argc0, argv, proc_id);
+	proc_init(ps, procs, nitems(procs), debug, execpath, argc0, argv,
+	    proc_id);
 
 	log_procinit("parent");
 
@@ -319,7 +326,9 @@ parent_configure(struct relayd *env)
 
 	/* CLI always wins over log level form config. */
 	if (cli_verbose)
-		env->sc_conf.opts |= RELAYD_OPT_VERBOSE;
+		env->sc_conf.loglevel = LOGLVL_DEBUG;
+
+	log_setlevel(env->sc_conf.loglevel);
 
 	for (id = 0; id < PROC_MAX; id++) {
 		if (id == privsep_process)
@@ -416,11 +425,29 @@ parent_dispatch_pfe(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct relayd		*env = ps->ps_env;
 	struct ctl_demote	 demote;
 	struct ctl_netroute	 crt;
+	struct ctl_logopt	 logopt;
 	u_int			 v;
+	u_int8_t		 loglv;
 	char			*str = NULL;
 	size_t			 s;
 
 	switch (imsg_get_type(imsg)) {
+	case IMSG_CTL_LOGLEVEL:
+		if (imsg_get_data(imsg, &loglv, sizeof(loglv)) == -1) {
+			log_warn("%s: imsg_get_data", __func__);
+			return (-1);
+		}
+		env->sc_conf.loglevel = loglv;
+		log_setlevel(loglv);
+		proc_forward_imsg(ps, imsg, PROC_CA);
+		break;
+	case IMSG_CTL_LOGOPTION:
+		if (imsg_get_data(imsg, &logopt, sizeof(logopt)) == -1) {
+			log_warn("%s: imsg_get_data", __func__);
+			return (-1);
+		}
+		config_setlogoption(&logopt, &env->sc_conf);
+		break;
 	case IMSG_DEMOTE:
 		if (imsg_get_data(imsg, &demote, sizeof(demote)) == -1) {
 			log_warn("%s: imsg_get_data", __func__);
@@ -839,18 +866,94 @@ kv_log(struct rsession *con, struct kv *kv, u_int16_t labelid,
 	return (0);
 }
 
+/*
+ * Match "pattern" against "str".
+ * Returns 1 on match, 0 on no match or error.
+ */
+static int
+_kv_match(const char *pattern, const char *str, u_int16_t matching)
+{
+	struct str_find	 sm;
+	const char	*errstr = NULL;
+
+	if (pattern == NULL || str == NULL)
+		return (0);
+
+	if (matching & (KV_FLAG_VAL_PATTERN | KV_FLAG_KEY_PATTERN)) {
+		if (str_find(str, pattern, &sm, 1, &errstr) > 0 &&
+		    errstr == NULL)
+			return (1);
+		if (errstr != NULL)
+			log_warnx("%s: pattern \"%s\": %s", __func__, pattern,
+			    errstr);
+		return (0);
+	}
+	if (matching &
+	    (KV_FLAG_VAL_GLOBBING_ICASE | KV_FLAG_KEY_GLOBBING_ICASE))
+		return (fnmatch(pattern, str, FNM_CASEFOLD) != FNM_NOMATCH);
+
+	if (matching &
+	    (KV_FLAG_VAL_GLOBBING | KV_FLAG_KEY_GLOBBING))
+		return (fnmatch(pattern, str, 0) != FNM_NOMATCH);
+
+	/* no matching keyword: literal, case-insensitive */
+	return (strcasecmp(pattern, str) == 0);
+}
+
+int
+kv_match_key(const struct kv *kv, const char *str)
+{
+	u_int16_t	matching = kv->kv_flags & (KV_FLAG_KEY_PATTERN |
+	    KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE);
+
+	return (_kv_match(kv->kv_key, str, matching));
+}
+
+int
+kv_match_val(const struct kv *kv, const char *str)
+{
+	u_int16_t	matching = kv->kv_flags & (KV_FLAG_VAL_PATTERN |
+	    KV_FLAG_VAL_GLOBBING | KV_FLAG_VAL_GLOBBING_ICASE);
+
+	return (_kv_match(kv->kv_value, str, matching));
+}
+
+const char *
+kv_key_flag_str(u_int16_t flags)
+{
+	if (flags & KV_FLAG_KEY_PATTERN)
+		return ("pattern");
+	if (flags & KV_FLAG_KEY_GLOBBING_ICASE)
+		return ("glob ignorecase");
+	if (flags & KV_FLAG_KEY_GLOBBING)
+		return ("glob");
+	return ("literal");
+}
+
+/*
+ * Look up for "kv"
+ * Return the matched kv, or NULL if none.
+ */
 struct kv *
 kv_find(struct kvtree *keys, struct kv *kv)
 {
-	struct kv	*match;
-	const char	*key;
+	struct kv	*match = NULL;
 
-	if (kv->kv_flags & KV_FLAG_GLOBBING) {
-		/* Test header key using shell globbing rules */
-		key = kv->kv_key == NULL ? "" : kv->kv_key;
+	 /*
+	  * If the key uses glob(7) or a patterns(7) expression, fall back
+	  * to a linear scan and match each entry.
+	  */
+	if (kv->kv_flags &
+	    (KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE |
+	     KV_FLAG_KEY_PATTERN)) {
 		RB_FOREACH(match, kvtree, keys) {
-			if (fnmatch(key, match->kv_key, FNM_CASEFOLD) == 0)
+			if (kv_match_key(kv, match->kv_key)) {
+				log_debug("%s: %s \"%s\" matched key \"%s\"",
+				    __func__,
+				    kv_key_flag_str(kv->kv_flags),
+				    kv->kv_key, match->kv_key);
 				break;
+			}
 		}
 	} else {
 		/* Fast tree-based lookup only works without globbing */
@@ -945,10 +1048,41 @@ rule_add(struct protocol *proto, struct relay_rule *rule, const char *rulefile)
 			break;
 		}
 
-		if (kv->kv_value != NULL && strchr(kv->kv_value, '$') != NULL)
+		/* Only auto-detect on the side that is not a pattern. */
+		if ((kv->kv_option == KEY_OPTION_APPEND ||
+		    kv->kv_option == KEY_OPTION_SET) &&
+		    kv->kv_value != NULL &&
+		    !(kv->kv_flags & KV_FLAG_VAL_PATTERN) &&
+		    strchr(kv->kv_value, '$') != NULL)
 			kv->kv_flags |= KV_FLAG_MACRO;
-		if (kv->kv_key != NULL && strpbrk(kv->kv_key, "*?[") != NULL)
-			kv->kv_flags |= KV_FLAG_GLOBBING;
+		/*
+		 * Without a matching keyword, path and query keys are
+		 * case-sensitive glob(7), cookie and url keys literal
+		 * and case-insensitive.
+		 */
+		if ((kv->kv_type == KEY_TYPE_PATH ||
+		    kv->kv_type == KEY_TYPE_QUERY) &&
+		    (kv->kv_flags & (KV_FLAG_KEY_PATTERN |
+		     KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE)) == 0)
+			kv->kv_flags |= KV_FLAG_KEY_GLOBBING;
+		/*
+		 * glob ignorecase without metacharacters is a literal
+		 * compare, which allows the tree lookup.
+		 */
+		if (kv->kv_key != NULL &&
+		    (kv->kv_flags & KV_FLAG_KEY_GLOBBING_ICASE) &&
+		    strpbrk(kv->kv_key, "*?[\\") == NULL)
+			kv->kv_flags &= ~KV_FLAG_KEY_GLOBBING_ICASE;
+		/*
+		 * Header keys without a matching keyword that contain "*?[",
+		 * including the "*" set above for "header log" without a key,
+		 * are glob ignorecase.
+		 */
+		if (kv->kv_type == KEY_TYPE_HEADER && kv->kv_key != NULL &&
+		    (kv->kv_flags & (KV_FLAG_KEY_PATTERN |
+		     KV_FLAG_KEY_GLOBBING | KV_FLAG_KEY_GLOBBING_ICASE)) == 0 &&
+		    strpbrk(kv->kv_key, "*?[") != NULL)
+			kv->kv_flags |= KV_FLAG_KEY_GLOBBING_ICASE;
 	}
 
 	if (rulefile == NULL) {

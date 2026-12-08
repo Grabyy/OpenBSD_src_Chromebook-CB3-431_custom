@@ -1,4 +1,4 @@
-/*	$OpenBSD: radiusd_bsdauth.c,v 1.21 2026/08/04 13:24:44 claudio Exp $	*/
+/*	$OpenBSD: radiusd_bsdauth.c,v 1.25 2026/11/30 14:07:27 yasuoka Exp $	*/
 
 /*
  * Copyright (c) 2015 YASUOKA Masahiko <yasuoka@yasuoka.net>
@@ -33,6 +33,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <syslog.h>
 #include <unistd.h>
@@ -85,7 +86,7 @@ main(int argc, char *argv[])
 	struct imsg	 imsg;
 	size_t		 datalen;
 	pid_t		 pid;
-	char		*saved_argv0;
+	char		 execpath[PATH_MAX];
 
 	while ((ch = getopt(argc, argv, "M")) != -1)
 		switch (ch) {
@@ -96,9 +97,11 @@ main(int argc, char *argv[])
 		default:
 			break;
 		}
-	saved_argv0 = argv[0];
 	argc -= optind;
 	argv += optind;
+
+	if (getexecpath(execpath, sizeof execpath) != 0)
+		errx(1, "getexecpath");
 
 	if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, PF_UNSPEC,
 	    pairsock) == -1)
@@ -106,7 +109,7 @@ main(int argc, char *argv[])
 
 	openlog(NULL, LOG_PID, LOG_DAEMON);
 
-	pid = start_child(saved_argv0, pairsock[1]);
+	pid = start_child(execpath, pairsock[1]);
 
 	/*
 	 * Privileged process
@@ -142,12 +145,10 @@ main(int argc, char *argv[])
 				}
 				args = (struct auth_usercheck_args *)imsg.data;
 
-				if (datalen < sizeof(struct auth_usercheck_args)
-				    + args->userlen + args->passlen) {
-					syslog(LOG_ERR, "Short message");
-					break;
-				}
-				if (args->userlen < 1 || args->passlen < 1) {
+				if (args->userlen < 1 || args->passlen < 1 ||
+				    args->userlen > datalen - sizeof(*args) ||
+				    args->passlen > datalen - sizeof(*args) -
+				    args->userlen) {
 					syslog(LOG_ERR, "Broken message");
 					break;
 				}
@@ -182,13 +183,10 @@ main(int argc, char *argv[])
 					break;
 				}
 				args = (struct auth_groupcheck_args *)imsg.data;
-				if (datalen <
-				    sizeof(struct auth_groupcheck_args) +
-				    args->userlen + args->grouplen) {
-					syslog(LOG_ERR, "Short message");
-					break;
-				}
-				if (args->userlen < 1 || args->grouplen < 1) {
+				if (args->userlen < 1 || args->grouplen < 1 ||
+				    args->userlen > datalen - sizeof(*args) ||
+				    args->grouplen > datalen - sizeof(*args) -
+				    args->userlen) {
 					syslog(LOG_ERR, "Broken message");
 					break;
 				}
@@ -353,8 +351,11 @@ module_bsdauth_userpass(void *ctx, u_int q_id, const char *user,
 	iov[2].iov_base = (char *)pass;
 	iov[2].iov_len = usercheck.passlen;
 
-	imsg_composev(&module->ibuf, IMSG_BSDAUTH_USERCHECK, 0, 0, -1, iov, 3);
-	imsgbuf_flush(&module->ibuf);
+	if (imsg_composev(&module->ibuf, IMSG_BSDAUTH_USERCHECK, 0, 0, -1,
+	    iov, 3) == -1)
+		fatal("imsg_composev() failed in module_bsdauth_userpass()");
+	if (imsgbuf_flush(&module->ibuf) == -1)
+		fatal("imsgbuf_flush() failed in module_bsdauth_userpass()");
 	if (imsgbuf_read(&module->ibuf) != 1)
 		fatal("imsgbuf_read() failed in module_bsdauth_userpass()");
 	if (imsgbuf_get(&module->ibuf, &imsg) <= 0)
@@ -377,12 +378,17 @@ module_bsdauth_userpass(void *ctx, u_int q_id, const char *user,
 			iov[1].iov_len = groupcheck.userlen;
 			iov[2].iov_base = (char *)group;
 			iov[2].iov_len = groupcheck.grouplen;
-			imsg_composev(&module->ibuf, IMSG_BSDAUTH_GROUPCHECK,
-			    0, 0, -1, iov, 3);
-			imsgbuf_flush(&module->ibuf);
+			if (imsg_composev(&module->ibuf,
+			    IMSG_BSDAUTH_GROUPCHECK, 0, 0, -1, iov, 3) == -1)
+				fatal("imsg_composev() failed in "
+				    "module_bsdauth_userpass()");
+			if (imsgbuf_flush(&module->ibuf) == -1)
+				fatal("imsgbuf_flush() failed in "
+				    "module_bsdauth_userpass()");
 			if (imsgbuf_read(&module->ibuf) != 1)
 				fatal("imsgbuf_read() failed in "
 				    "module_bsdauth_userpass()");
+			imsg_free(&imsg);
 			if (imsgbuf_get(&module->ibuf, &imsg) <= 0)
 				fatal("imsgbuf_get() failed in "
 				    "module_bsdauth_userpass()");
@@ -402,7 +408,7 @@ auth_ng:
 }
 
 pid_t
-start_child(char *argv0, int fd)
+start_child(char *execpath, int fd)
 {
 	char *argv[5];
 	int argc = 0;
@@ -424,11 +430,11 @@ start_child(char *argv0, int fd)
 	} else if (fcntl(fd, F_SETFD, 0) == -1)
 		fatal("cannot setup imsg fd");
 
-	argv[argc++] = argv0;
+	argv[argc++] = execpath;
 	argv[argc++] = "-M";	/* main proc */
 	argv[argc++] = NULL;
-	execvp(argv0, argv);
-	fatal("execvp");
+	execv(execpath, argv);
+	fatal("execv");
 }
 
 static void

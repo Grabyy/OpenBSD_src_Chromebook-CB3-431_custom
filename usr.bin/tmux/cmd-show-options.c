@@ -1,4 +1,4 @@
-/* $OpenBSD: cmd-show-options.c,v 1.76 2026/07/27 19:15:58 nicm Exp $ */
+/* $OpenBSD: cmd-show-options.c,v 1.78 2026/11/28 09:34:50 nicm Exp $ */
 
 /*
  * Copyright (c) 2007 Nicholas Marriott <nicholas.marriott@gmail.com>
@@ -50,6 +50,7 @@ static enum cmd_retval	cmd_show_options_all(struct cmd *, struct cmdq_item *,
 
 const struct cmd_entry cmd_show_options_entry = {
 	.name = "show-options",
+	.description = "Show server, session, or pane options.",
 	.alias = "show",
 
 	.args = { "AgF:Hpqst:vw", 0, 1, NULL },
@@ -63,6 +64,7 @@ const struct cmd_entry cmd_show_options_entry = {
 
 const struct cmd_entry cmd_show_window_options_entry = {
 	.name = "show-window-options",
+	.description = "Show window options.",
 	.alias = "showw",
 
 	.args = { "F:gvt:", 0, 1, NULL },
@@ -76,6 +78,7 @@ const struct cmd_entry cmd_show_window_options_entry = {
 
 const struct cmd_entry cmd_show_hooks_entry = {
 	.name = "show-hooks",
+	.description = "Show hooks.",
 	.alias = NULL,
 
 	.args = { "BF:gpt:w", 0, 1, NULL },
@@ -104,8 +107,10 @@ cmd_show_options_exec(struct cmd *self, struct cmdq_item *item)
 		scope = options_scope_from_flags(args, window, target, &oo,
 		    &cause);
 		if (scope == OPTIONS_TABLE_NONE) {
-			if (args_has(args, 'q'))
+			if (args_has(args, 'q')) {
+				free(cause);
 				return (CMD_RETURN_NORMAL);
+			}
 			cmdq_error(item, "%s", cause);
 			free(cause);
 			return (CMD_RETURN_ERROR);
@@ -136,8 +141,10 @@ cmd_show_options_exec(struct cmd *self, struct cmdq_item *item)
 	scope = options_scope_from_name(args, window, name, target, &oo,
 	    &cause);
 	if (scope == OPTIONS_TABLE_NONE) {
-		if (args_has(args, 'q'))
+		if (args_has(args, 'q')) {
+			free(cause);
 			goto out;
+		}
 		cmdq_error(item, "%s", cause);
 		free(cause);
 		goto fail;

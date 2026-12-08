@@ -1,4 +1,4 @@
-#	$OpenBSD: GENERIC,v 1.866 2026/07/16 21:30:40 daniel Exp $
+#	$OpenBSD: GENERIC,v 1.869 2026/12/04 13:05:43 renaud Exp $
 #
 # For further information on compiling OpenBSD kernels, see the config(8)
 # man page.
@@ -18,7 +18,6 @@ option		USER_PCICONF	# user-space PCI configuration
 option		APERTURE	# in-kernel aperture driver for XFree86
 option		MTRR		# CPU memory range attributes control
 
-option		NTFS		# NTFS support
 option		SUSPEND
 option		HIBERNATE
 
@@ -297,6 +296,7 @@ kue*	at uhub?		# Kawasaki KL5KUSB101B based Ethernet
 smsc*	at uhub?		# SMSC LAN95xx Ethernet
 cdce*	at uhub?		# CDC Ethernet
 urndis*	at uhub?		# Remote NDIS Ethernet
+uncm*	at uhub?		# Network Control Model
 upl*	at uhub?		# Prolific PL2301/PL2302 host-to-host `network'
 ugl*	at uhub?		# Genesys Logic GL620USB-A host-to-host `network'
 udav*	at uhub?		# Davicom DM9601 based Ethernet
@@ -480,7 +480,6 @@ sd*	at scsibus?		# SCSI disk drives
 st*	at scsibus?		# SCSI tape drives
 cd*	at scsibus?		# SCSI CD-ROM drives
 ch*	at scsibus?		# SCSI autochangers
-safte*	at scsibus?		# SCSI accessed fault-tolerant enclosures
 ses*	at scsibus?		# SCSI enclosure services
 uk*	at scsibus?		# unknown SCSI
 

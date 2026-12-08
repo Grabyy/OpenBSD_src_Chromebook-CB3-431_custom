@@ -1,4 +1,4 @@
-/* $OpenBSD: rpki-asn1.h,v 1.14 2026/04/07 11:52:21 job Exp $ */
+/* $OpenBSD: rpki-asn1.h,v 1.18 2026/12/06 19:22:36 job Exp $ */
 /*
  * Copyright (c) 2025 Job Snijders <job@openbsd.org>
  * Copyright (c) 2025 Theo Buehler <tb@openbsd.org>
@@ -24,22 +24,6 @@
 #include <openssl/asn1.h>
 #include <openssl/asn1t.h>
 #include <openssl/x509.h>
-
-/*
- * Autonomous System Provider Authorization (ASPA)
- * reference: draft-ietf-sidrops-aspa-profile
- */
-
-extern ASN1_ITEM_EXP ASProviderAttestation_it;
-
-typedef struct {
-	ASN1_INTEGER *version;
-	ASN1_INTEGER *customerASID;
-	STACK_OF(ASN1_INTEGER) *providers;
-} ASProviderAttestation;
-
-DECLARE_ASN1_FUNCTIONS(ASProviderAttestation);
-
 
 /*
  * Canonical Cache Representation (CCR)
@@ -233,7 +217,6 @@ typedef struct {
 
 DECLARE_ASN1_FUNCTIONS(ContentInfo);
 
-
 /*
  * RPKI Manifest
  * reference: RFC 9286.
@@ -269,7 +252,6 @@ typedef struct {
 } Manifest;
 
 DECLARE_ASN1_FUNCTIONS(Manifest);
-
 
 /*
  * Route Origin Authorization (ROA)
@@ -317,7 +299,6 @@ typedef struct {
 } RouteOriginAttestation;
 
 DECLARE_ASN1_FUNCTIONS(RouteOriginAttestation);
-
 
 /*
  * RPKI Signed Checklist (RSC)
@@ -373,73 +354,5 @@ typedef struct {
 } RpkiSignedChecklist;
 
 DECLARE_ASN1_FUNCTIONS(RpkiSignedChecklist);
-
-
-/*
- * Signed Prefix List (SPL)
- * reference: draft-ietf-sidrops-rpki-prefixlist
- */
-
-extern ASN1_ITEM_EXP AddressFamilyPrefixes_it;
-extern ASN1_ITEM_EXP SignedPrefixList_it;
-
-DECLARE_STACK_OF(ASN1_BIT_STRING);
-
-typedef struct {
-	ASN1_OCTET_STRING *addressFamily;
-	STACK_OF(ASN1_BIT_STRING) *addressPrefixes;
-} AddressFamilyPrefixes;
-
-DECLARE_STACK_OF(AddressFamilyPrefixes);
-
-#ifndef DEFINE_STACK_OF
-#define sk_ASN1_BIT_STRING_num(st)	SKM_sk_num(ASN1_BIT_STRING, (st))
-#define sk_ASN1_BIT_STRING_value(st, i)	SKM_sk_value(ASN1_BIT_STRING, (st), (i))
-
-#define sk_AddressFamilyPrefixes_num(st)	\
-    SKM_sk_num(AddressFamilyPrefixes, (st))
-#define sk_AddressFamilyPrefixes_value(st, i)	\
-    SKM_sk_value(AddressFamilyPrefixes, (st), (i))
-#endif
-
-typedef struct {
-	ASN1_INTEGER *version;
-	ASN1_INTEGER *asid;
-	STACK_OF(AddressFamilyPrefixes) *prefixBlocks;
-} SignedPrefixList;
-
-DECLARE_ASN1_FUNCTIONS(SignedPrefixList);
-
-
-/*
- * Trust Anchor Key (TAK)
- * reference: RFC 9691
- */
-
-extern ASN1_ITEM_EXP TAKey_it;
-extern ASN1_ITEM_EXP TAK_it;
-
-DECLARE_STACK_OF(ASN1_IA5STRING);
-
-#ifndef DEFINE_STACK_OF
-#define sk_ASN1_IA5STRING_num(st) SKM_sk_num(ASN1_IA5STRING, (st))
-#define sk_ASN1_IA5STRING_value(st, i) SKM_sk_value(ASN1_IA5STRING, (st), (i))
-#endif
-
-typedef struct {
-	STACK_OF(ASN1_UTF8STRING) *comments;
-	STACK_OF(ASN1_IA5STRING) *certificateURIs;
-	X509_PUBKEY *subjectPublicKeyInfo;
-} TAKey;
-
-typedef struct {
-	ASN1_INTEGER *version;
-	TAKey *current;
-	TAKey *predecessor;
-	TAKey *successor;
-} TAK;
-
-DECLARE_ASN1_FUNCTIONS(TAK);
-
 
 #endif /* ! RPKI_ASN1_H */

@@ -1,4 +1,4 @@
-/*	$OpenBSD: ip6_output.c,v 1.308 2026/08/05 09:43:19 bluhm Exp $	*/
+/*	$OpenBSD: ip6_output.c,v 1.312 2026/12/07 20:13:43 jan Exp $	*/
 /*	$KAME: ip6_output.c,v 1.172 2001/03/25 09:55:56 itojun Exp $	*/
 
 /*
@@ -133,9 +133,6 @@ int ip6_insert_jumboopt(struct ip6_exthdrs *, u_int32_t);
 int ip6_splithdr(struct mbuf *, struct ip6_exthdrs *);
 int ip6_getpmtu(struct rtentry *, struct ifnet *, u_long *);
 int copypktopts(struct ip6_pktopts *, struct ip6_pktopts *);
-static __inline u_int16_t __attribute__((__unused__))
-    in6_cksum_phdr(const struct in6_addr *, const struct in6_addr *,
-    u_int32_t, u_int32_t);
 void in6_delayed_cksum(struct mbuf *, u_int8_t);
 
 int ip6_output_ipsec_pmtu_update(struct tdb *, struct route *,
@@ -490,7 +487,7 @@ reroute:
 			 * if necessary.
 			 */
 			if (atomic_load_int(&ip6_mforwarding) &&
-			    ip6_mrouter[ifp->if_rdomain] &&
+			    ip6_mrouter_active(ifp->if_rdomain) &&
 			    (flags & IPV6_FORWARDING) == 0) {
 				int rv;
 
@@ -586,13 +583,13 @@ reroute:
 	if (m == NULL)
 		goto done;
 	ip6 = mtod(m, struct ip6_hdr *);
-	if ((m->m_pkthdr.pf.flags & (PF_TAG_REROUTE | PF_TAG_GENERATED)) ==
-	    (PF_TAG_REROUTE | PF_TAG_GENERATED)) {
+	if ((m->m_pkthdr.pf.flags & (PF_FLAG_REROUTE | PF_FLAG_GENERATED)) ==
+	    (PF_FLAG_REROUTE | PF_FLAG_GENERATED)) {
 		/* already rerun the route lookup, go on */
-		m->m_pkthdr.pf.flags &= ~(PF_TAG_GENERATED | PF_TAG_REROUTE);
-	} else if (m->m_pkthdr.pf.flags & PF_TAG_REROUTE) {
+		m->m_pkthdr.pf.flags &= ~(PF_FLAG_GENERATED | PF_FLAG_REROUTE);
+	} else if (m->m_pkthdr.pf.flags & PF_FLAG_REROUTE) {
 		/* tag as generated to skip over pf_test on rerun */
-		m->m_pkthdr.pf.flags |= PF_TAG_GENERATED;
+		m->m_pkthdr.pf.flags |= PF_FLAG_GENERATED;
 		finaldst = ip6->ip6_dst;
 		if (ro == &iproute)
 			rtfree(ro->ro_rt);
@@ -2515,9 +2512,9 @@ ip6_randomid_init(void)
  *	Compute significant parts of the IPv6 checksum pseudo-header
  *	for use in a delayed TCP/UDP checksum calculation.
  */
-static __inline u_int16_t __attribute__((__unused__))
+uint16_t
 in6_cksum_phdr(const struct in6_addr *src, const struct in6_addr *dst,
-    u_int32_t len, u_int32_t nxt)
+    uint32_t len, uint32_t nxt)
 {
 	u_int32_t sum = 0;
 	const u_int16_t *w;
@@ -2590,6 +2587,13 @@ in6_proto_cksum_out(struct mbuf *m, struct ifnet *ifp)
 {
 	struct ip6_hdr *ip6 = mtod(m, struct ip6_hdr *);
 
+	/*
+	 * TSO packets need non-standard pseudo checksums.
+	 * The interface will handle it later.
+	 */
+	if (ISSET(m->m_pkthdr.csum_flags, M_TCP_TSO))
+		return;
+
 	/* some hw and in6_delayed_cksum need the pseudo header cksum */
 	if (m->m_pkthdr.csum_flags &
 	    (M_TCP_CSUM_OUT|M_UDP_CSUM_OUT|M_ICMP_CSUM_OUT)) {
@@ -2597,14 +2601,8 @@ in6_proto_cksum_out(struct mbuf *m, struct ifnet *ifp)
 		u_int16_t csum;
 
 		offset = ip6_lasthdr(m, 0, IPPROTO_IPV6, &nxt);
-		if (ISSET(m->m_pkthdr.csum_flags, M_TCP_TSO) &&
-		    in_ifcap_cksum(m, ifp, IFCAP_TSOv6)) {
-			csum = in6_cksum_phdr(&ip6->ip6_src, &ip6->ip6_dst,
-			    htonl(0), htonl(nxt));
-		} else {
-			csum = in6_cksum_phdr(&ip6->ip6_src, &ip6->ip6_dst,
-			    htonl(m->m_pkthdr.len - offset), htonl(nxt));
-		}
+		csum = in6_cksum_phdr(&ip6->ip6_src, &ip6->ip6_dst,
+		    htonl(m->m_pkthdr.len - offset), htonl(nxt));
 		if (nxt == IPPROTO_TCP)
 			offset += offsetof(struct tcphdr, th_sum);
 		else if (nxt == IPPROTO_UDP)
@@ -2751,7 +2749,7 @@ ip6_output_ipsec_send(struct tdb *tdb, struct mbuf *m, struct route *ro,
 	if (m == NULL)
 		return 0;
 	/*
-	 * PF_TAG_REROUTE handling or not...
+	 * PF_FLAG_REROUTE handling or not...
 	 * Packet is entering IPsec so the routing is
 	 * already overruled by the IPsec policy.
 	 * Until now the change was not reconsidered.

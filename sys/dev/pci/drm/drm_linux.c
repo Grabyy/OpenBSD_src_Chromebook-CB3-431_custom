@@ -1,4 +1,4 @@
-/*	$OpenBSD: drm_linux.c,v 1.144 2026/07/27 02:24:44 jsg Exp $	*/
+/*	$OpenBSD: drm_linux.c,v 1.150 2026/11/19 04:03:26 jsg Exp $	*/
 /*
  * Copyright (c) 2013 Jonathan Gray <jsg@openbsd.org>
  * Copyright (c) 2015, 2016 Mark Kettenis <kettenis@openbsd.org>
@@ -1249,6 +1249,38 @@ sg_free_table(struct sg_table *table)
 	    table->orig_nents * sizeof(struct scatterlist));
 	table->orig_nents = 0;
 	table->sgl = NULL;
+}
+
+int
+sg_alloc_table_from_pages_segment(struct sg_table *table, struct vm_page **pages,
+    unsigned int npages, unsigned int off, unsigned long size,
+    unsigned int max_segs, gfp_t gfp_mask)
+{
+	struct scatterlist *sg;
+	int r, i;
+	unsigned int len;
+
+	r = sg_alloc_table(table, npages, gfp_mask);
+	if (r != 0)
+		return r;
+
+	sg = table->sgl;
+	table->nents = 0;
+	len = PAGE_SIZE - off;
+	for (i = 0; i < npages; i++) {
+		if (i)
+			sg = sg_next(sg);
+		sg_set_page(sg, pages[i], len, off);
+		off = 0;
+		table->nents++;
+		size -= len;
+		if (size > PAGE_SIZE)
+			len = PAGE_SIZE;
+		else
+			len = size;
+	}
+
+	return 0;
 }
 
 int
@@ -3116,6 +3148,27 @@ bitmap_free(void *p)
 	kfree(p);
 }
 
+/* XXX assumes alignment mask is 0 */
+unsigned long
+bitmap_find_next_zero_area(unsigned long *p, unsigned long size,
+    unsigned long start, unsigned int n, unsigned long mask)
+{
+	unsigned long pos, end;
+
+	for (pos = start; pos < size ; pos = end) {
+		pos = find_next_zero_bit(p, size, pos);
+		if (pos == size)
+			return size;
+
+		end = find_next_bit(p, size, pos + 1);
+
+		if (end - pos >= n)
+			return pos;
+	}
+
+	return size;
+}
+
 int
 atomic_dec_and_mutex_lock(volatile int *v, struct rwlock *lock)
 {
@@ -3301,7 +3354,8 @@ get_unused_fd_flags(unsigned int flags)
 	struct filedesc *fdp = p->p_fd;
 	int error, fd;
 
-	KASSERT((flags & O_CLOEXEC) != 0);
+	if ((flags & O_CLOEXEC) != O_CLOEXEC)
+		return -1;
 
 	fdplock(fdp);
 retryalloc:
@@ -3392,13 +3446,13 @@ bus_dma_tag_t
 dma_tag_lookup(struct device *dev)
 {
 	extern struct cfdriver drm_cd;
-	struct drm_device *drm;
+	struct drm_softc *sc;
 	int i;
 
 	for (i = 0; i < drm_cd.cd_ndevs; i++) {
-		drm = drm_cd.cd_devs[i];
-		if (drm && drm->dev == dev)
-			return drm->dmat;
+		sc = drm_cd.cd_devs[i];
+		if (sc && &sc->sc_dev == dev)
+			return sc->sc_drm->dmat;
 	}
 
 	return ((struct platform_device *)dev)->dmat;
@@ -3478,6 +3532,26 @@ dma_map_resource(struct device *dev, phys_addr_t phys_addr, size_t size,
 	}
 
 	return map->dm_segs[0].ds_addr;
+}
+
+void
+dma_unmap_resource(struct device *dev, dma_addr_t addr, size_t size,
+    enum dma_data_direction dir, u_long attr)
+{
+	STUB();
+}
+
+int
+dma_map_sgtable(struct device *dev, struct sg_table *sgt,
+    enum dma_data_direction dir, unsigned long attrs)
+{
+	return 0;
+}
+
+void
+dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
+    enum dma_data_direction dir, unsigned long attrs)
+{
 }
 
 #ifdef BUS_DMA_FIXED
@@ -3659,6 +3733,12 @@ hrtimer_forward_now(struct timeout *to, ktime_t val)
 	timeout_abs_ts(to, &ts);
 
 	return 0;
+}
+
+int
+string_get_size(uint64_t size, uint64_t bsize, int units, char *buf, int blen)
+{
+	return snprintf(buf, blen, "%llu", size);
 }
 
 #ifdef __HAVE_FDT

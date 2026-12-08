@@ -2016,8 +2016,15 @@ template <class ELFT> void Writer<ELFT>::finalizeSections() {
     }
   }
 
+#if defined(__OpenBSD__)
+  if (ctx.in.mipsStubs)
+    ctx.in.mipsStubs->addSymbols();
+#endif
   if (ctx.in.mipsGot)
     ctx.in.mipsGot->build();
+#if defined(__OpenBSD__)
+  finalizeSynthetic(ctx, ctx.in.mipsStubs.get());
+#endif
 
   removeUnusedSyntheticSections(ctx);
   ctx.script->diagnoseOrphanHandling();
@@ -2700,6 +2707,16 @@ static std::string rangeToString(uint64_t addr, uint64_t len) {
 template <class ELFT> void Writer<ELFT>::assignFileOffsets() {
   ctx.out.programHeaders->offset = ctx.out.elfHeader->size;
   uint64_t off = ctx.out.elfHeader->size + ctx.out.programHeaders->size;
+
+#ifdef __OpenBSD__
+  // BFD's implicit script reserves 0x200 bytes before fixed-address SPARCV9
+  // -N payloads consumed by OpenFirmware.
+  if (!ctx.arg.relocatable && ctx.arg.omagic &&
+      ctx.arg.emachine == EM_SPARCV9 &&
+      ctx.arg.sectionStartMap.count(".text") &&
+      !ctx.script->hasSectionsCommand && !ctx.script->hasPhdrsCommands())
+    off = std::max<uint64_t>(off, 0x200);
+#endif
 
   PhdrEntry *lastRX = nullptr;
   for (Partition &part : ctx.partitions)

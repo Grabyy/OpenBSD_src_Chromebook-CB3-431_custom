@@ -1,4 +1,4 @@
-/*	$OpenBSD: server.c,v 1.137 2026/07/26 14:46:32 rsadowski Exp $	*/
+/*	$OpenBSD: server.c,v 1.152 2026/12/06 18:45:45 armani Exp $	*/
 
 /*
  * Copyright (c) 2006 - 2015 Reyk Floeter <reyk@openbsd.org>
@@ -141,6 +141,15 @@ server_tls_cmp(struct server *s1, struct server *s2)
 		return (-1);
 	if (sc1->tls_ticket_lifetime != sc2->tls_ticket_lifetime)
 		return (-1);
+
+	/* TLS client certificates */
+	if ((sc1->tls_flags & TLSFLAG_CA) &&
+	    strcmp(sc1->tls_ca_file, sc2->tls_ca_file) != 0)
+		return (-1);
+	if ((sc1->tls_flags & TLSFLAG_CRL) &&
+	    strcmp(sc1->tls_crl_file, sc2->tls_crl_file) != 0)
+		return (-1);
+
 	if (strcmp(sc1->tls_ciphers, sc2->tls_ciphers) != 0)
 		return (-1);
 	if (strcmp(sc1->tls_dhe_params, sc2->tls_dhe_params) != 0)
@@ -397,13 +406,6 @@ server_init(struct privsep *ps, struct privsep_proc *p, void *arg)
 
 	if (pledge("stdio rpath inet unix recvfd", NULL) == -1)
 		fatal("pledge");
-
-#if 0
-	/* Schedule statistics timer */
-	evtimer_set(&ps->ps_env->sc_statev, server_statistics, NULL);
-	memcpy(&tv, &ps->ps_env->sc_statinterval, sizeof(tv));
-	evtimer_add(&ps->ps_env->sc_statev, &tv);
-#endif
 }
 
 int
@@ -463,6 +465,7 @@ server_purge(struct server *srv)
 	}
 
 	server_headers_free(&srv->srv_conf.headers);
+	server_header_rules_free(&srv->srv_conf.header_rules);
 	tls_config_free(srv->srv_tls_config);
 	tls_free(srv->srv_tls_ctx);
 
@@ -478,6 +481,19 @@ server_headers_free(struct server_headers *headers)
 		free(hdr->name);
 		free(hdr->value);
 		free(hdr);
+	}
+}
+
+void
+server_header_rules_free(struct server_header_rules *rules)
+{
+	struct header_rule *rule, *trule;
+
+	TAILQ_FOREACH_SAFE(rule, rules, entry, trule) {
+		free(rule->name);
+		free(rule->value);
+		free(rule->return_uri);
+		free(rule);
 	}
 }
 
@@ -504,6 +520,7 @@ serverconfig_free(struct server_config *srv_conf)
 		free(param);
 	}
 	server_headers_free(&srv_conf->headers);
+	server_header_rules_free(&srv_conf->header_rules);
 }
 
 void
@@ -523,6 +540,7 @@ serverconfig_reset(struct server_config *srv_conf)
 	srv_conf->tls_ocsp_staple_file = NULL;
 	TAILQ_INIT(&srv_conf->fcgiparams);
 	TAILQ_INIT(&srv_conf->headers);
+	TAILQ_INIT(&srv_conf->header_rules);
 }
 
 struct server *
@@ -589,7 +607,7 @@ server_foreach(int (*srv_cb)(struct server *,
 	return (0);
 }
 
-struct server *
+static struct server *
 server_match(struct server *s2, int match_name)
 {
 	struct server	*s1;
@@ -614,6 +632,25 @@ server_match(struct server *s2, int match_name)
 	}
 
 	return (NULL);
+}
+
+/*
+ * Return the server with the same name, address and port.
+ */
+struct server *
+server_byname(struct server *s)
+{
+	return server_match(s, 1);
+}
+
+/*
+ * Return the first server with the same address and port.
+ * This is the server that owns the socket.
+ */
+struct server *
+server_bysocket(struct server *s)
+{
+	return server_match(s, 0);
 }
 
 int
@@ -906,7 +943,8 @@ server_tls_writecb(int fd, short event, void *arg)
 void
 server_input(struct client *clt)
 {
-	struct server_config	*srv_conf = clt->clt_srv_conf;
+	struct server_request	*req = clt->clt_req;
+	struct server_config	*srv_conf = req->req_srv_conf;
 	socklen_t		 slen;
 
 	if (server_httpdesc_init(clt) == -1) {
@@ -955,6 +993,7 @@ void
 server_write(struct bufferevent *bev, void *arg)
 {
 	struct client		*clt = arg;
+	struct server_request	*req = clt->clt_req;
 	struct evbuffer		*dst = EVBUFFER_OUTPUT(bev);
 
 	if (EVBUFFER_LENGTH(dst) == 0 && clt->clt_close_after_write) {
@@ -972,44 +1011,15 @@ server_write(struct bufferevent *bev, void *arg)
 	if (clt->clt_done)
 		goto done;
 
-	if (clt->clt_srvbev && clt->clt_srvbev_throttled) {
-		bufferevent_enable(clt->clt_srvbev, EV_READ);
-		clt->clt_srvbev_throttled = 0;
+	if (req->req_srvbev && req->req_srvbev_throttled) {
+		bufferevent_enable(req->req_srvbev, EV_READ);
+		req->req_srvbev_throttled = 0;
 	}
 
 	return;
  done:
 	(*bev->errorcb)(bev, EVBUFFER_WRITE, bev->cbarg);
 	return;
-}
-
-void
-server_read(struct bufferevent *bev, void *arg)
-{
-	struct client		*clt = arg;
-	struct evbuffer		*src = EVBUFFER_INPUT(bev);
-
-	getmonotime(&clt->clt_tv_last);
-
-	if (!EVBUFFER_LENGTH(src))
-		return;
-	if (server_bufferevent_write_buffer(clt, src) == -1)
-		goto fail;
-	if (clt->clt_done)
-		goto done;
-
-	if (EVBUFFER_LENGTH(EVBUFFER_OUTPUT(clt->clt_bev)) > (size_t)
-	    SERVER_MAX_PREFETCH * clt->clt_sndbufsiz) {
-		bufferevent_disable(clt->clt_srvbev, EV_READ);
-		clt->clt_srvbev_throttled = 1;
-	}
-
-	return;
- done:
-	(*bev->errorcb)(bev, EVBUFFER_READ, bev->cbarg);
-	return;
- fail:
-	server_close(clt, strerror(errno));
 }
 
 void
@@ -1020,7 +1030,7 @@ server_error(struct bufferevent *bev, short error, void *arg)
 
 	if (error & EVBUFFER_TIMEOUT) {
 		if (!clt->clt_headersdone && clt->clt_line > 0)
-			server_abort_http(clt, 408, "timeout");
+			server_abort_http(clt->clt_req, 408, "timeout");
 		else
 			server_close(clt, "timeout");
 		return;
@@ -1061,6 +1071,7 @@ server_accept(int fd, short event, void *arg)
 {
 	struct server		*srv = arg;
 	struct client		*clt = NULL;
+	struct server_request	*req;
 	socklen_t		 slen;
 	struct sockaddr_storage	 ss;
 	int			 s = -1;
@@ -1091,16 +1102,21 @@ server_accept(int fd, short event, void *arg)
 	if ((clt = calloc(1, sizeof(*clt))) == NULL)
 		goto err;
 
+	if ((req = calloc(1, sizeof(*req))) == NULL)
+		goto err;
+	clt->clt_req = req;
+	req->req_clt = clt;
+
 	/* Pre-allocate log buffer */
 	clt->clt_log = evbuffer_new();
 	if (clt->clt_log == NULL)
 		goto err;
 
 	clt->clt_s = s;
-	clt->clt_fd = -1;
+	req->req_fd = -1;
 	clt->clt_toread = TOREAD_UNLIMITED;
 	clt->clt_srv = srv;
-	clt->clt_srv_conf = &srv->srv_conf;
+	req->req_srv_conf = &srv->srv_conf;
 	clt->clt_id = ++server_cltid;
 	clt->clt_srv_id = srv->srv_conf.id;
 	clt->clt_pid = getpid();
@@ -1133,13 +1149,6 @@ server_accept(int fd, short event, void *arg)
 	server_clients++;
 	SPLAY_INSERT(client_tree, &srv->srv_clients, clt);
 
-	/* Pre-allocate output buffer */
-	clt->clt_output = evbuffer_new();
-	if (clt->clt_output == NULL) {
-		server_close(clt, "failed to allocate output buffer");
-		return;
-	}
-
 	if (srv->srv_conf.flags & SRVFLAG_TLS) {
 		if (tls_accept_socket(srv->srv_tls_ctx, &clt->clt_tls_ctx,
 		    clt->clt_s) != 0) {
@@ -1158,6 +1167,8 @@ server_accept(int fd, short event, void *arg)
  err:
 	if (s != -1) {
 		close(s);
+		if (clt != NULL)
+			free(clt->clt_req);
 		free(clt);
 		/*
 		 * the client struct was not completely set up, but still
@@ -1171,7 +1182,7 @@ void
 server_tls_handshake(int fd, short event, void *arg)
 {
 	struct client *clt = (struct client *)arg;
-	struct server *srv = (struct server *)clt->clt_srv;
+	struct server *srv = clt->clt_srv;
 	int ret;
 
 	if (event == EV_TIMEOUT) {
@@ -1258,9 +1269,10 @@ server_sendlog(struct server_config *srv_conf, int cmd, const char *emsg, ...)
 void
 server_log(struct client *clt, const char *msg)
 {
+	struct server_request	*req = clt->clt_req;
 	char			 ibuf[HOST_NAME_MAX + 1],
 				 obuf[HOST_NAME_MAX + 1];
-	struct server_config	*srv_conf = clt->clt_srv_conf;
+	struct server_config	*srv_conf = req->req_srv_conf;
 	char			*ptr = NULL, *vmsg = NULL;
 	int			 debug_cmd = -1;
 
@@ -1304,10 +1316,11 @@ server_log(struct client *clt, const char *msg)
 void
 server_close(struct client *clt, const char *msg)
 {
+	struct server_request	*req = clt->clt_req;
 	struct server		*srv = clt->clt_srv;
 
-	if (clt->clt_fcgi_count-- > 0) {
-		clt->clt_fcgi_error = msg;
+	if (req->req_fcgi_count-- > 0) {
+		req->req_fcgi_error = msg;
 		return;
 	}
 
@@ -1324,23 +1337,21 @@ server_close(struct client *clt, const char *msg)
 	event_del(&clt->clt_ev);
 	if (clt->clt_bev != NULL)
 		bufferevent_disable(clt->clt_bev, EV_READ|EV_WRITE);
-	if (clt->clt_srvbev != NULL)
-		bufferevent_disable(clt->clt_srvbev, EV_READ|EV_WRITE);
+	if (req->req_srvbev != NULL)
+		bufferevent_disable(req->req_srvbev, EV_READ|EV_WRITE);
 
 	server_log(clt, msg);
 
 	if (clt->clt_bev != NULL)
 		bufferevent_free(clt->clt_bev);
-	if (clt->clt_output != NULL)
-		evbuffer_free(clt->clt_output);
-	if (clt->clt_srvevb != NULL)
-		evbuffer_free(clt->clt_srvevb);
+	if (req->req_srvevb != NULL)
+		evbuffer_free(req->req_srvevb);
 
-	if (clt->clt_srvbev != NULL)
-		bufferevent_free(clt->clt_srvbev);
+	if (req->req_srvbev != NULL)
+		bufferevent_free(req->req_srvbev);
 
-	if (clt->clt_fd != -1)
-		close(clt->clt_fd);
+	if (req->req_fd != -1)
+		close(req->req_fd);
 	if (clt->clt_s != -1)
 		close(clt->clt_s);
 
@@ -1351,6 +1362,7 @@ server_close(struct client *clt, const char *msg)
 
 	free(clt->clt_close_msg);
 
+	free(req);
 	free(clt);
 	server_clients--;
 }
@@ -1361,7 +1373,7 @@ server_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 	struct server			*srv;
 	struct server_tls_ticket	 key;
 
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	case IMSG_CFG_MEDIA:
 		if (config_getmedia(httpd_env, imsg) != 0)
 			return (-1);
@@ -1386,6 +1398,10 @@ server_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 		if (config_getserver_headers(httpd_env, imsg) != 0)
 			return (-1);
 		break;
+	case IMSG_CFG_HEADER_RULES:
+		if (config_getserver_header_rules(httpd_env, imsg) != 0)
+			return (-1);
+		break;
 	case IMSG_CFG_DONE:
 		if (config_getcfg(httpd_env, imsg) != 0)
 			return (-1);
@@ -1399,8 +1415,8 @@ server_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 			return (-1);
 		break;
 	case IMSG_TLSTICKET_REKEY:
-		IMSG_SIZE_CHECK(imsg, (&key));
-		memcpy(&key, imsg->data, sizeof(key));
+		if (imsg_get_data(imsg, &key, sizeof(key)) == -1)
+			fatalx("%s: imsg_get_data", __func__);
 		/* apply to the right server */
 		if ((srv = server_byid(key.tt_id)) == NULL) {
 			log_debug("%s: invalid sever id", __func__);
@@ -1422,7 +1438,7 @@ server_dispatch_parent(int fd, struct privsep_proc *p, struct imsg *imsg)
 int
 server_dispatch_logger(int fd, struct privsep_proc *p, struct imsg *imsg)
 {
-	switch (imsg->hdr.type) {
+	switch (imsg_get_type(imsg)) {
 	default:
 		return (-1);
 	}
@@ -1468,7 +1484,7 @@ int
 server_bufferevent_print(struct client *clt, const char *str)
 {
 	if (clt->clt_bev == NULL)
-		return (evbuffer_add(clt->clt_output, str, strlen(str)));
+		return (-1);
 	return (bufferevent_write(clt->clt_bev, str, strlen(str)));
 }
 
@@ -1476,47 +1492,36 @@ int
 server_bufferevent_write_buffer(struct client *clt, struct evbuffer *buf)
 {
 	if (clt->clt_bev == NULL)
-		return (evbuffer_add_buffer(clt->clt_output, buf));
+		return (-1);
 	return (bufferevent_write_buffer(clt->clt_bev, buf));
-}
-
-int
-server_bufferevent_write_chunk(struct client *clt,
-    struct evbuffer *buf, size_t size)
-{
-	int ret;
-	ret = server_bufferevent_write(clt, EVBUFFER_DATA(buf), size);
-	if (ret != -1)
-		evbuffer_drain(buf, size);
-	return (ret);
-}
-
-int
-server_bufferevent_write(struct client *clt, void *data, size_t size)
-{
-	if (clt->clt_bev == NULL)
-		return (evbuffer_add(clt->clt_output, data, size));
-	return (bufferevent_write(clt->clt_bev, data, size));
-}
-
-int
-server_bufferevent_write_close(struct client *clt, void *data, size_t size)
-{
-	if (clt->clt_bev == NULL)
-		return (-1);
-	if (clt->clt_close_after_write)
-		return (-1);
-
-	clt->clt_persist = 0;
-	clt->clt_close_after_write = 1;
-
-	return (bufferevent_write(clt->clt_bev, data, size));
 }
 
 int
 server_client_cmp(struct client *a, struct client *b)
 {
 	return ((int)a->clt_id - b->clt_id);
+}
+
+int
+server_current_time(char *timestamp, size_t len)
+{
+	struct tm	 tm;
+	struct timeval	 now;
+	size_t		 l;
+	int		 n;
+
+	if (gettimeofday(&now, NULL) == -1)
+		return (-1);
+	if (gmtime_r(&now.tv_sec, &tm) == NULL)
+		return (-1);
+	if ((l = strftime(timestamp, len, "%FT%T", &tm)) == 0)
+		return (-1);
+	n = snprintf(timestamp + l, len - l, ".%03ldZ",
+	    (long)now.tv_usec / 1000);
+	if (n < 0 || (size_t)n >= len - l)
+		return (-1);
+
+	return (0);
 }
 
 SPLAY_GENERATE(client_tree, client, clt_nodes, server_client_cmp);
